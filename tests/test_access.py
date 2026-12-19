@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import unittest
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from unittest.mock import patch
 from fastapi.testclient import TestClient
@@ -9,6 +10,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"backend"))
 import main
 import access
 from core import gemini_usage, GEMINI_USAGE
+from media import DiskVideo
 
 OWNER="test-owner-secret-very-long"
 ENV={"APP_ACCESS_KEY":OWNER,"GEMINI_API_KEY":"owner-gemini-secret","APIFY_TOKEN":"owner-apify-secret",
@@ -102,6 +104,37 @@ class AccessTests(unittest.TestCase):
                 self.assertEqual(self.client.get("/api/jobs/"+jid,headers=bearer(outsider)).status_code,404)
                 self.assertEqual(self.client.get("/api/jobs/"+jid+"/inspection",headers=bearer(outsider)).status_code,404)
                 self.assertEqual(self.client.post("/api/jobs/"+jid+"/continue",headers={**bearer(outsider),"X-RF-Gemini-Key":"other","X-RF-Gemini-Free":"true"}).status_code,404)
+
+    def test_large_manual_upload_spools_to_disk(self):
+        media_bytes=b'0000ftyp0000'+b'x'*100
+        with patch.object(main.executor,"submit") as submit,patch.object(main,"MEMORY_VIDEO_LIMIT",32):
+            response=self.client.post("/api/jobs",files={"video":("original.mp4",media_bytes,"video/mp4")},headers=bearer(OWNER))
+            self.assertEqual(response.status_code,202)
+            video=submit.call_args.args[4]
+            self.assertIsInstance(video,DiskVideo)
+            try:
+                self.assertEqual(video.path.read_bytes(),media_bytes)
+                self.assertNotIn(str(video.path),self.client.get("/api/jobs/"+response.json()["id"],headers=bearer(OWNER)).text)
+            finally:
+                video.close()
+            self.assertFalse(video.path.exists())
+
+    def test_expired_disk_resume_is_deleted(self):
+        directory=TemporaryDirectory()
+        path=Path(directory.name)/"video.mp4"
+        path.write_bytes(b'private')
+        video=DiskVideo(directory,path,'video/mp4',7)
+        now=time.time()
+        main.jobs["example"]={"status":"done","created":now,"expires":now-1,"resume":{"video":video},"result":{"can_continue":True,"remaining":["Vidéo"]}}
+        main.prune_jobs(now)
+        self.assertFalse(path.exists())
+        self.assertFalse(main.jobs["example"]["result"]["can_continue"])
+
+    def test_unauthenticated_upload_rejected_before_job(self):
+        with patch.object(main.executor,"submit") as submit:
+            response=self.client.post("/api/jobs",files={"video":("video.mp4",b'0000ftyp0000',"video/mp4")})
+        self.assertIn(response.status_code,(401,403))
+        submit.assert_not_called()
 
     def test_context_isolated_and_usage_scoped(self):
         own=access.credentials(access.OWNER)

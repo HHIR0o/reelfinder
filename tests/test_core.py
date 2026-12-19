@@ -6,14 +6,15 @@ import unittest
 import shutil
 import subprocess
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
+from types import SimpleNamespace, ModuleType
 from urllib.error import HTTPError
 from email.message import Message
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 from core import (reel_url, normalize_results, analyze, continue_analysis, video_from_cdn,
                   apify_free_status, instagram_audio, grounded_tracks, grounded_albums, actor_run, shazam_tracks,
-                  credible_completion, merge_visual_passes, recover_video, CDNVideoError, MAX_VIDEO)
-from media import clip_windows, audio_clips, recognized_track, extract_media
+                  credible_completion, merge_visual_passes, recover_video, CDNVideoError, MAX_VIDEO, MEMORY_VIDEO_LIMIT, gemini_analyze)
+from media import DiskVideo, clip_windows, audio_clips, recognized_track, extract_media
 
 URL = 'https://www.instagram.com/reel/abc/'
 ENV = {'ENABLE_APIFY':'true','APIFY_TOKEN':'test'}
@@ -223,6 +224,86 @@ class CoreTests(unittest.TestCase):
             with self.assertRaises(CDNVideoError) as err: video_from_cdn(ROW['videoUrl'])
             self.assertEqual(err.exception.reason,'too_large')
             r.read.assert_not_called()
+
+    def test_stream_download_without_content_length_is_bounded(self):
+        headers=Message()
+        headers['Content-Type']='video/mp4'
+        original=b'0000ftyp0000'+b'x'*40
+        with patch('core.MAX_VIDEO',32),patch('core.build_opener') as opener:
+            r=opener.return_value.open.return_value.__enter__.return_value
+            r.headers=headers
+            r.read.side_effect=io.BytesIO(original).read
+            with self.assertRaises(CDNVideoError) as err: video_from_cdn(ROW['videoUrl'])
+            self.assertEqual(err.exception.reason,'too_large')
+            self.assertEqual(r.read.call_args.args[0],33)
+
+    @unittest.skipUnless(shutil.which('ffmpeg'),'ffmpeg not installed locally')
+    def test_real_large_video_download_and_analysis_original_media(self):
+        # A real audio+video MP4 padded with a standard free box to exceed 20 MiB.
+        # This exercises the actual large-file path without any provider calls.
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'source.mp4'
+            subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-f','lavfi','-i','color=c=black:s=320x240:r=8',
+                '-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','5','-c:v','mpeg4','-c:a','aac',str(path)],check=True,timeout=20)
+            padding_size=MEMORY_VIDEO_LIMIT
+            with path.open('ab') as out:
+                out.write(padding_size.to_bytes(4,'big')+b'free')
+                out.write(b'\x00'*(padding_size-8))
+            size=path.stat().st_size
+            self.assertGreater(size,MEMORY_VIDEO_LIMIT)
+            headers=Message()
+            headers['Content-Type']='video/mp4'
+            headers['Content-Length']=str(size)
+            with path.open('rb') as original,patch('core.build_opener') as opener:
+                r=opener.return_value.open.return_value.__enter__.return_value
+                r.headers=headers
+                r.read.side_effect=original.read
+                video,status=recover_video(ROW)
+            self.assertEqual(status,'downloaded_large')
+            self.assertIsInstance(video,DiskVideo)
+            try:
+                self.assertEqual(video.size,size)
+                self.assertEqual(video.path.stat().st_size,size)
+                self.assertGreater(r.read.call_count,10)
+                sampled=extract_media(video)
+                self.assertTrue(sampled['audio'])
+                self.assertGreaterEqual(len(sampled['frames']),2)
+                self.assertAlmostEqual(sampled['duration'],5,delta=0.1)
+                with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]) as scrape,patch('core.video_from_cdn',return_value=video),patch('core.shazam_scan',return_value=SCAN),patch('core.gemini_analyze',return_value=EMPTY) as ai:
+                    result=analyze(URL,'',None,lambda *_:None)
+                self.assertEqual(result['media_status'],'downloaded_large')
+                self.assertEqual(result['sources']['video'],'analysée')
+                self.assertEqual(ai.call_count,2)
+                self.assertIs(ai.call_args_list[1].args[1],video)
+                scrape.assert_called_once()
+            finally:
+                temp_path=video.path
+                video.close()
+                self.assertFalse(temp_path.exists())
+
+    def test_gemini_upload_uses_disk_file_without_recopying(self):
+        # Gemini SDK is replaced with a fake; this test consumes no credits.
+        directory=tempfile.TemporaryDirectory()
+        path=Path(directory.name)/'original.mp4'
+        path.write_bytes(b'0000ftyp0000')
+        video=DiskVideo(directory,path,'video/mp4',path.stat().st_size)
+        client=MagicMock()
+        client.files.upload.return_value=SimpleNamespace(name='files/test',state=SimpleNamespace(name='ACTIVE'))
+        client.models.generate_content.return_value=SimpleNamespace(text='{"tracks":[]}',usage_metadata=None)
+        fake_genai=ModuleType('genai')
+        fake_genai.Client=MagicMock(return_value=client)
+        fake_genai.types=MagicMock()
+        google=ModuleType('google')
+        google.genai=fake_genai
+        try:
+            with patch.dict(sys.modules,{'google':google,'google.genai':fake_genai}):
+                self.assertEqual(gemini_analyze({},video),{'tracks':[]})
+            client.files.upload.assert_called_once_with(file=path,config={'mime_type':'video/mp4'})
+            client.files.delete.assert_called_once_with(name='files/test')
+            self.assertTrue(path.exists()) # resume may still need the original, not the SDK upload
+        finally:
+            video.close()
+        self.assertFalse(path.exists())
 
     def test_cdn_error_does_not_expose_provider_text(self):
         with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]),patch('core.video_from_cdn',side_effect=RuntimeError('sensitive URL and token')),patch('core.gemini_analyze',return_value=EMPTY):

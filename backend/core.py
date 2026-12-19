@@ -10,14 +10,16 @@ from urllib.parse import urlsplit, quote, urlencode, urljoin
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError
 from decimal import Decimal
-from tempfile import NamedTemporaryFile
-from media import extract_media, shazam_scan
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from media import DiskVideo, extract_media, shazam_scan
 from credits import equivalent_artists, artist_parts
 from access import current, usage_key
 
-MAX_VIDEO = 20 * 1024 * 1024
+MAX_VIDEO = 100 * 1024 * 1024
+MEMORY_VIDEO_LIMIT = 20 * 1024 * 1024
+VIDEO_CHUNK = 256 * 1024
 SOURCES = {"description", "texte", "parole", "audio", "metadata", "shazam", "pochette"}
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.8.2"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 GEMINI_USAGE=[]
 USAGE_LOCK=threading.Lock()
@@ -378,14 +380,16 @@ def actor_run(url, mode, limit):
 MEDIA_STATUS = {
     "pending": "en attente",
     "downloaded": "vidéo reçue",
+    "downloaded_large": "vidéo reçue (fichier volumineux)",
     "imported": "vidéo importée",
+    "imported_large": "vidéo importée (fichier volumineux)",
     "not_provided": "aucun lien vidéo fourni par Apify",
     "no_item": "publication non récupérée par Apify",
     "collection_failed": "collecte Instagram indisponible",
     "collection_disabled": "collecte Instagram désactivée",
     "access_denied": "accès au fichier vidéo refusé ou limité",
     "expired": "lien vidéo expiré ou introuvable",
-    "too_large": "vidéo supérieure à 20 Mo",
+    "too_large": "vidéo supérieure à 100 Mo",
     "bad_url": "adresse vidéo non prise en charge",
     "bad_format": "fichier vidéo incomplet ou incompatible",
     "unavailable": "téléchargement vidéo indisponible",
@@ -437,21 +441,47 @@ def video_candidates(row):
 
 
 def video_from_cdn(url):
+    """Bound downloads by size and time; spool to disk instead of allocating 100 MiB."""
     if not valid_video_url(url):
         raise CDNVideoError("bad_url")
-    with build_opener(NoRedirect()).open(Request(url), timeout=45) as r:
-        mime = r.headers.get_content_type()
-        if mime not in ("video/mp4", "video/quicktime", "application/octet-stream"):
-            raise CDNVideoError("bad_format")
-        length = r.headers.get("Content-Length")
-        if length and length.isdigit() and int(length) > MAX_VIDEO:
-            raise CDNVideoError("too_large")
-        data = r.read(MAX_VIDEO + 1)
-        if len(data) > MAX_VIDEO:
-            raise CDNVideoError("too_large")
-        if len(data) < 12 or data[4:8] != b"ftyp" or (length and length.isdigit() and int(length) != len(data)):
-            raise CDNVideoError("bad_format")
-        return data, "video/mp4"
+    directory = TemporaryDirectory(prefix="reelfinder-video-")
+    path = Path(directory.name) / "reel.mp4"
+    transferred = False
+    try:
+        with build_opener(NoRedirect()).open(Request(url), timeout=30) as r:
+            mime = r.headers.get_content_type()
+            if mime not in ("video/mp4", "video/quicktime", "application/octet-stream"):
+                raise CDNVideoError("bad_format")
+            length = r.headers.get("Content-Length")
+            expected = int(length) if length and length.isdigit() else None
+            if expected is not None and expected > MAX_VIDEO:
+                raise CDNVideoError("too_large")
+            size = 0
+            deadline = time.monotonic() + 120
+            with path.open("wb") as target:
+                while True:
+                    if time.monotonic() > deadline:
+                        raise CDNVideoError("unavailable")
+                    chunk = r.read(min(VIDEO_CHUNK, MAX_VIDEO + 1 - size))
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_VIDEO:
+                        raise CDNVideoError("too_large")
+                    target.write(chunk)
+            with path.open("rb") as source:
+                header = source.read(12)
+            if len(header) < 12 or header[4:8] != b"ftyp" or (expected is not None and expected != size):
+                raise CDNVideoError("bad_format")
+        mime = "video/quicktime" if mime == "video/quicktime" else "video/mp4"
+        if size <= MEMORY_VIDEO_LIMIT:
+            return path.read_bytes(), mime
+        result = DiskVideo(directory,path,mime,size)
+        transferred = True
+        return result
+    finally:
+        if not transferred:
+            directory.cleanup()
 
 
 def recover_video(row):
@@ -465,7 +495,8 @@ def recover_video(row):
     failures = []
     for url in valid[:3]:
         try:
-            return video_from_cdn(url), "downloaded"
+            video = video_from_cdn(url)
+            return video, "downloaded_large" if isinstance(video, DiskVideo) else "downloaded"
         except CDNVideoError as exc:
             failures.append(exc.reason)
         except HTTPError as exc:
@@ -545,19 +576,23 @@ SCHEMA = {"type":"object","properties":{"coverage":{"type":"string","enum":["com
 def gemini_analyze(data, video=None, *, audio=None, frames=()):
     from google import genai
     from google.genai import types
-    client = genai.Client(api_key=current().gemini, http_options=types.HttpOptions(timeout=90000,
+    client = genai.Client(api_key=current().gemini, http_options=types.HttpOptions(timeout=180000 if isinstance(video, DiskVideo) else 90000,
         retry_options=types.HttpRetryOptions(attempts=1)))
     uploaded = None
     path = None
     try:
         parts = [PROMPT, "Données à analyser :\n" + json.dumps(data, ensure_ascii=False)]
         if video:
-            content, mime = video
-            with NamedTemporaryFile(suffix=".mp4", delete=False) as f:
-                path = Path(f.name)
-                f.write(content)
-            uploaded = client.files.upload(file=path, config={"mime_type": mime})
-            end = time.monotonic() + 70
+            if isinstance(video, DiskVideo):
+                upload_path, mime = video.path, video.mime
+            else:
+                content, mime = video
+                with NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+                    path = Path(f.name)
+                    f.write(content)
+                upload_path = path
+            uploaded = client.files.upload(file=upload_path, config={"mime_type": mime})
+            end = time.monotonic() + (150 if isinstance(video, DiskVideo) else 70)
             while uploaded.state and uploaded.state.name == "PROCESSING":
                 if time.monotonic() > end:
                     raise TimeoutError("Traitement vidéo trop long.")
@@ -811,7 +846,7 @@ def analyze(url, manual_description, manual_video, progress, inspect=None, *, mo
         return result
     video = manual_video
     if video:
-        sources["download"] = "imported"
+        sources["download"] = "imported_large" if isinstance(video, DiskVideo) else "imported"
     elif row:
         progress("Récupération de la vidéo pour vérifier les autres morceaux", sources)
         video, sources["download"] = recover_video(row)

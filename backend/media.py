@@ -25,15 +25,36 @@ def ffmpeg_exe():
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
+# Large source files are streamed to ephemeral storage, never retained as a large
+# Python byte string. The directory is owned by the object and is removed when
+# the last job/continuation reference is released (including on exceptions).
+class DiskVideo:
+    def __init__(self, directory, path, mime, size):
+        self.directory = directory
+        self.path = Path(path)
+        self.mime = mime
+        self.size = size
+
+    def close(self):
+        self.directory.cleanup()
+
+
 def extract_media(video):
-    """Return original audio in mono WAV and timestamped sampled images, with strict resource caps."""
+    """Sample the original video, without re-encoding it or reading a large file into RAM."""
+    if isinstance(video, DiskVideo):
+        return extract_media_path(video.path)
+    with TemporaryDirectory(prefix="reelfinder-input-") as directory:
+        path = Path(directory) / "reel.mp4"
+        path.write_bytes(video[0])
+        return extract_media_path(path)
+
+
+def extract_media_path(path):
     exe = ffmpeg_exe()
     prefix = [exe, "-hide_banner", "-nostdin", "-threads", "1",
               "-filter_threads", "1", "-protocol_whitelist", "file,pipe"]
-    with TemporaryDirectory(prefix="reelfinder-") as directory:
+    with TemporaryDirectory(prefix="reelfinder-sample-") as directory:
         root = Path(directory)
-        path = root / "reel.mp4"
-        path.write_bytes(video[0])
         probe = subprocess.run(prefix + ["-i", str(path)], capture_output=True, timeout=15)
         match = re.search(rb"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", probe.stderr)
         duration = (int(match[1]) * 3600 + int(match[2]) * 60 + float(match[3])) if match else None

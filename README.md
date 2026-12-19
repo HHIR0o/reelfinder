@@ -37,8 +37,14 @@ informations du Reel. Aucun commentaire n'est recherché ni envoyé à Gemini.
 Si la vidéo n'est pas récupérable, l'analyse est signalée comme incomplète
 (plutôt qu'un résultat vide trompeur). Au plus trois adresses vidéo explicites
 de la même réponse Apify sont vérifiées, sans nouvelle collecte ; un refus
-d'accès ou une limitation arrête les tentatives. Une vidéo MP4/MOV de 20 Mo
+d'accès ou une limitation arrête les tentatives. Une vidéo MP4/MOV de 100 Mo
 maximum peut être importée sans lien Instagram pour éviter une autre collecte.
+Les vidéos de plus de 20 Mio et jusqu'à 100 Mio sont traitées depuis des fichiers
+temporaires (audio et images extraits de l'original, envoi direct via Gemini Files API
+si l'analyse complète est nécessaire). Elles ne sont ni compressées ni chargées
+intégralement en mémoire. Les fichiers sont nettoyés lorsque l'analyse se termine
+ou que l'état temporaire de continuation est libéré. La limite de durée de
+l'échantillonnage reste fixée à 180 secondes.
 Les journaux serveur ne contiennent que l'identifiant technique du job, son
 issue, le statut de récupération et le nombre de titres, sans liens ni titres.
 Les résultats incomplets dus à une récupération impossible ne sont pas mis en cache.
@@ -79,7 +85,7 @@ avoir exporté la bibliothèque. Tester le traitement hors réseau : `node tests
 
 Pour un essai réel, utiliser un Reel public dont on connaît déjà les titres :
 1. coller le Reel ; vérifier le statut du crédit Instagram, ShazamIO, images et vidéo complète ;
-2. si l'accès échoue, importer le MP4/MOV (20 Mo maximum) et coller la description si nécessaire ;
+2. si l'accès échoue, importer le MP4/MOV (100 Mo maximum) et coller la description si nécessaire ;
 3. cliquer sur Spotify : « direct » ouvre la fiche exacte, « recherche » ouvre la recherche de secours.
 4. contrôler la bibliothèque, le marquage et l'export.
 

@@ -6,17 +6,37 @@ import asyncio
 import base64
 import logging
 from typing import Annotated
+from pathlib import Path
+from contextlib import asynccontextmanager, suppress
+from tempfile import TemporaryDirectory
+from media import DiskVideo
 from access import authorize, redeem, issue, credentials, provider_scope, OWNER
 from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from core import analyze, continue_analysis, reel_url, MAX_VIDEO, GEMINI_MODEL, APP_VERSION, apify_free_status, gemini_usage, words, quota_pause
+from core import analyze, continue_analysis, reel_url, MAX_VIDEO, MEMORY_VIDEO_LIMIT, VIDEO_CHUNK, GEMINI_MODEL, APP_VERSION, apify_free_status, gemini_usage, words, quota_pause
 from catalog import enrich_tracks
 from credits import equivalent_artists
 from pydantic import BaseModel
 
-app = FastAPI(title="ReelFinder", docs_url=None, redoc_url=None, openapi_url=None)
+@asynccontextmanager
+async def lifespan(app):
+    async def cleanup():
+        while True:
+            await asyncio.sleep(30)
+            with lock:
+                prune_jobs(time.time())
+    task = asyncio.create_task(cleanup())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title="ReelFinder", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 origins = [s.strip() for s in os.getenv("FRONTEND_ORIGINS", "https://hhir0o.github.io").split(",") if s.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST"],
                    allow_headers=["Authorization", "Content-Type", "X-RF-Gemini-Key", "X-RF-Apify-Token", "X-RF-Gemini-Free"])
@@ -32,9 +52,16 @@ MAX_INSPECTION_BYTES = 8_000_000
 @app.middleware("http")
 async def limit_upload(request, call_next):
     if request.method == "POST":
+        # Reject unauthenticated uploads before the multipart parser spools them.
+        if request.url.path == "/api/jobs":
+            try:
+                authorize(request.headers.get("authorization",""))
+            except HTTPException as exc:
+                return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers={"Cache-Control":"no-store, private"})
         try:
-            if int(request.headers.get("content-length", "0")) > MAX_VIDEO + 100_000:
-                return JSONResponse({"detail":"Fichier trop volumineux (20 Mo maximum)."}, status_code=413)
+            limit = MAX_VIDEO + 100_000 if request.url.path == "/api/jobs" else MEMORY_VIDEO_LIMIT + 100_000
+            if int(request.headers.get("content-length", "0")) > limit:
+                return JSONResponse({"detail":"Fichier trop volumineux (100 Mo maximum)."}, status_code=413)
         except ValueError:
             return JSONResponse({"detail":"Taille de requête invalide."}, status_code=400)
     response=await call_next(request)
@@ -98,21 +125,28 @@ def config(authorization: str = Header(default=""), gemini: GeminiHeader="", api
                 "apify_free":apify_free_status() if enabled else {"allowed":False,"reason":"Token Apify manquant ou collecte désactivée."}}
 
 
+def release_resume(job):
+    state = job.pop("resume", None)
+    if state and isinstance(state.get("video"), DiskVideo):
+        state["video"].close()
+
+
 def prune_jobs(now):
-    """Keep only two private continuation videos, at most 30 minutes per completed job."""
+    """Keep only two private continuation videos, expiring automatically after 30 minutes."""
     for key in list(jobs):
         j = jobs[key]
         if j["status"] != "running" and now - j["created"] > 3600:
+            release_resume(j)
             del jobs[key]
         elif j.get("resume") and now >= j.get("expires", 0):
-            j.pop("resume",None)
+            release_resume(j)
             if j.get("result"):
                 j["result"].update(can_continue=False,remaining=[])
         if key in jobs and j.get("inspection") and j["status"]!="running" and now>=j.get("inspection_until",0):
             j.pop("inspection",None)
     resumable = sorted((j for j in jobs.values() if j.get("resume")),key=lambda j:j["expires"],reverse=True)
     for j in resumable[MAX_RESUMES:]:
-        j.pop("resume",None)
+        release_resume(j)
         j["result"].update(can_continue=False,remaining=[])
     inspected=sorted((j for j in jobs.values() if j.get("inspection")),key=lambda j:j.get("inspection_until",0),reverse=True)
     for j in inspected[MAX_INSPECTIONS:]:
@@ -209,22 +243,43 @@ async def start(url: str = Form(default=""),
         raise HTTPException(400, "Limite de 16 000 caractères.")
     media = None
     if video:
+        directory = TemporaryDirectory(prefix="reelfinder-upload-")
+        path = Path(directory.name) / "reel.mp4"
+        transferred = False
         try:
             if video.content_type not in ("video/mp4", "video/quicktime", "application/octet-stream"):
                 raise HTTPException(400, "Choisis une vidéo MP4 ou MOV.")
-            data = await video.read(MAX_VIDEO + 1)
-            if len(data) > MAX_VIDEO:
-                raise HTTPException(413, "Vidéo trop volumineuse (20 Mo maximum).")
-            if len(data) < 12 or data[4:8] != b"ftyp":
+            size = 0
+            with path.open("wb") as target:
+                while True:
+                    chunk = await video.read(min(VIDEO_CHUNK, MAX_VIDEO + 1 - size))
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_VIDEO:
+                        raise HTTPException(413, "Vidéo trop volumineuse (100 Mo maximum).")
+                    target.write(chunk)
+            with path.open("rb") as source:
+                header = source.read(12)
+            if len(header) < 12 or header[4:8] != b"ftyp":
                 raise HTTPException(400, "Vidéo MP4/MOV invalide.")
-            media = (data, video.content_type if video.content_type != "application/octet-stream" else "video/mp4")
+            mime = "video/quicktime" if video.content_type == "video/quicktime" else "video/mp4"
+            if size <= MEMORY_VIDEO_LIMIT:
+                media = (path.read_bytes(), mime)
+            else:
+                media = DiskVideo(directory,path,mime,size)
+                transferred = True
         finally:
             await video.close()
+            if not transferred:
+                directory.cleanup()
     with lock:
         now = time.time()
         prune_jobs(now)
         starts[:] = [(owner,t) for owner,t in starts if now - t < 86400]
         if any(j["status"] == "running" for j in jobs.values()):
+            if isinstance(media, DiskVideo):
+                media.close()
             raise HTTPException(409, "Une analyse est déjà en cours.")
         id_ = secrets.token_urlsafe(24)
         jobs[id_] = {"status":"running", "stage":"Démarrage", "sources":{}, "created":now, "url":canonical,"mode":mode,"owner":subject}

@@ -9,7 +9,7 @@ const MODES={quick:"Rapide",smart:"Intelligent",deep:"Approfondi"};
 const DEFAULT_BACKEND = window.REEL_CONFIG?.backend || "";
 let vaultSession=null, pendingAccess=null, unlockedOnce=false;
 const settings=()=>({backend:DEFAULT_BACKEND,code:vaultSession?.data.token||"",gemini:vaultSession?.data.gemini||"",apify:vaultSession?.data.apify||"",free:!!vaultSession?.data.free,role:vaultSession?.data.role||""});
-const MEDIA_LABELS = {pending:"en attente",downloaded:"vidéo reçue",imported:"vidéo importée",not_provided:"aucun lien vidéo fourni par Apify",no_item:"publication non récupérée par Apify",collection_failed:"collecte Instagram indisponible",collection_disabled:"collecte Instagram désactivée",access_denied:"accès au fichier refusé ou limité",expired:"lien expiré ou introuvable",too_large:"vidéo supérieure à 20 Mo",bad_url:"adresse non prise en charge",bad_format:"fichier incomplet ou incompatible",unavailable:"téléchargement indisponible",not_requested:"non demandée"};
+const MEDIA_LABELS = {pending:"en attente",downloaded:"vidéo reçue",downloaded_large:"vidéo volumineuse reçue",imported:"vidéo importée",imported_large:"vidéo volumineuse importée",not_provided:"aucun lien vidéo fourni par Apify",no_item:"publication non récupérée par Apify",collection_failed:"collecte Instagram indisponible",collection_disabled:"collecte Instagram désactivée",access_denied:"accès au fichier refusé ou limité",expired:"lien expiré ou introuvable",too_large:"vidéo supérieure à 100 Mo",bad_url:"adresse non prise en charge",bad_format:"fichier incomplet ou incompatible",unavailable:"téléchargement indisponible",not_requested:"non demandée"};
 const SOURCE_NAMES = {metadata:"Audio Instagram",description:"Description",download:"Récupération vidéo",fingerprint:"ShazamIO",sample:"Images / parole",video:"Vidéo complète",catalog:"Catalogue musical"};
 const SOURCE_LABELS = {description:"description",texte:"texte à l'écran",parole:"paroles du présentateur",audio:"son",commentaire:"ancienne source",metadata:"audio crédité sur Instagram",shazam:"empreinte ShazamIO",pochette:"pochette d’album"};
 const create = (tag, cls, value) => {const e=document.createElement(tag);if(cls)e.className=cls;if(value!==undefined)e.textContent=value;return e;};
@@ -246,7 +246,7 @@ function renderResult(result, url, id=null){
   }
   if(inaccessible||(result.media_status&&["not_provided","no_item","collection_failed","access_denied","expired","too_large","bad_url","bad_format","unavailable"].includes(result.media_status))){
     const upload=create("button","secondary continue-btn","Importer la vidéo pour l’analyser");upload.type="button";
-    upload.onclick=()=>{tab("analyse");$("manual").open=true;if($("analysis-mode").value==="quick")$("analysis-mode").value="smart";message($("form-message"),"Sélectionne la vidéo MP4/MOV (20 Mo maximum). Laisse le champ du lien vide pour éviter une nouvelle collecte Apify.");$("manual").scrollIntoView({behavior:"smooth",block:"center"});$("video").focus();};
+    upload.onclick=()=>{tab("analyse");$("manual").open=true;if($("analysis-mode").value==="quick")$("analysis-mode").value="smart";message($("form-message"),"Sélectionne la vidéo MP4/MOV (100 Mo maximum). Laisse le champ du lien vide pour éviter une nouvelle collecte Apify.");$("manual").scrollIntoView({behavior:"smooth",block:"center"});$("video").focus();};
     panel.append(upload);
   }
   if(url){const a=create("a","text-btn","Voir le Reel original ↗");a.href=url;a.target="_blank";a.rel="noopener noreferrer";panel.append(a);}
@@ -554,7 +554,7 @@ async function runQueue(){
 }
 async function poll(id,url,item=null){
   setBusy(true);
-  for(let i=0;i<180;i++){
+  for(let i=0;i<300;i++){
     let job;try{job=await req("/api/jobs/"+encodeURIComponent(id));}catch(e){if(!e.status||e.status>=500){$("stage").textContent="Reconnexion au serveur…";await sleep(3500);continue;}throw e;}
     $("stage").textContent=job.stage;renderSources($("live-sources"),job.sources);
     if(job.status==="blocked")throw Object.assign(Error(job.stage),{status:429,quotaPause:job.quota_pause,geminiUsage:job.gemini_usage});
@@ -598,7 +598,7 @@ $("analysis-form").onsubmit=async e=>{
   try{
     const url=normalizeUrl($("reel-url").value), description=$("description").value.trim(), video=$("video").files[0],mode=$("analysis-mode").value,force=$("force-analysis").checked;
     if(!url&&!description&&!video)throw Error("Ajoute un lien Instagram, une vidéo ou une description.");
-    if(video&&video.size>20*1024*1024)throw Error("Vidéo trop volumineuse (20 Mo maximum).");
+    if(video&&video.size>100*1024*1024)throw Error("Vidéo trop volumineuse (100 Mo maximum).");
     const item={id:crypto.randomUUID(),url,description,video:video||null,mode,force,status:"pending"};
     const cached=cachedFor(item);
     if(cached){
