@@ -9,7 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 from core import (reel_url, normalize_results, analyze, continue_analysis, video_from_cdn,
-                  apify_free_status, instagram_audio, grounded_tracks, grounded_albums, actor_run, shazam_tracks)
+                  apify_free_status, instagram_audio, grounded_tracks, grounded_albums, actor_run, shazam_tracks,
+                  credible_completion, merge_visual_passes)
 from media import clip_windows, audio_clips, recognized_track, extract_media
 
 URL = 'https://www.instagram.com/reel/abc/'
@@ -93,6 +94,35 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(events['video']['status'],'response')
         self.assertEqual(result['tracks'],[])
         self.assertNotIn('inspection',result)
+    def test_explicit_timestamped_title_reference_not_discarded(self):
+        raw=match('Jigsaw falling into place','Radiohead','texte')
+        raw['tracks'][0]['evidence']="Le titre est écrit à l'écran à 00:08 et la pochette est affichée."
+        tracks=grounded_tracks(raw,{},frames=True)
+        self.assertEqual(len(tracks),1)
+        self.assertEqual(tracks[0]['title'],'Jigsaw falling into place')
+        self.assertEqual(tracks[0]['artist'],'')
+        raw['tracks'][0]['evidence']="Ressemblance sonore vers 00:08"
+        self.assertEqual(grounded_tracks(raw,{},frames=True),[])
+    def test_structured_transcription_and_cover(self):
+        raw=match('Jigsaw falling into place','Radiohead','texte')
+        raw['tracks'][0].update(sources=['texte','pochette'],evidence="Le titre est affiché à 00:08.",
+            visible_text='3. Jigsaw falling into place',cover_title='In Rainbows',cover_artist='Radiohead')
+        raw['albums']=[{'title':'In Rainbows','artist':'Radiohead','confidence':'forte','evidence':'Pochette à 00:08',
+                        'cover_text':'IN RAINBOWS RADIOHEAD','cover_detail':'Typographie multicolore superposée sur un fond très sombre'}]
+        tracks=grounded_tracks(raw,{},frames=True)
+        self.assertEqual(tracks[0]['artist'],'Radiohead')
+        self.assertEqual(tracks[0]['confidence'],'probable')
+        self.assertIn('pochette',tracks[0]['sources'])
+        self.assertNotIn('_visible_text',tracks[0])
+        raw['list_heading']='Top 3 Lifemaxxing songs'
+        self.assertFalse(credible_completion(raw,tracks,{}))
+    def test_conflicting_model_credits(self):
+        a=grounded_tracks(match("Don't Speak",'Artist A','texte'),{},frames=True)
+        b=grounded_tracks(match("Don't Speak",'Artist B','texte'),{},frames=True)
+        result=merge_visual_passes(a,b)
+        self.assertEqual(len(result),1)
+        self.assertEqual(result[0]['artist'],'')
+        self.assertIn('contradictoires',result[0]['evidence'])
     def test_cover_can_support_artist_of_named_song(self):
         raw=match('Jigsaw Falling Into Place','Radiohead','texte')
         raw['tracks'][0].update(sources=['texte','pochette'],evidence='00:03 Jigsaw Falling Into Place shown beside In Rainbows cover by Radiohead')

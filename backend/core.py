@@ -13,7 +13,7 @@ from media import extract_media, shazam_scan
 
 MAX_VIDEO = 20 * 1024 * 1024
 SOURCES = {"description", "texte", "parole", "audio", "metadata", "shazam", "pochette"}
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.6.3"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
 def reel_url(value, *, resolve=True):
@@ -114,10 +114,18 @@ def grounded_albums(raw, visual):
         title, artist, evidence = text(item.get("title"),180), text(item.get("artist"),180), text(item.get("evidence"),300)
         if not title or not artist or not evidence:
             continue
-        if not contains_name(evidence,title) or not contains_name(evidence,artist):
+        cover_text=text(item.get("cover_text"),300)
+        cover_detail=text(item.get("cover_detail"),300)
+        printed=contains_name(cover_text,title) and contains_name(cover_text,artist)
+        named=contains_name(evidence,title) and contains_name(evidence,artist)
+        # A distinct visual description may corroborate a proposed album, but
+        # cannot establish its identity with the certainty of an explicit credit.
+        distinctive=len(words(cover_detail).split())>=7
+        if not (printed or named or distinctive):
             continue
-        out[(words(title),words(artist))] = {"title":title,"artist":artist,"evidence":evidence,
-            "confidence":item["confidence"],"spotify":spotify(title,artist)}
+        proof=" | ".join(x for x in (evidence,cover_text,cover_detail) if x)
+        out[(words(title),words(artist))] = {"title":title,"artist":artist,"evidence":proof[:300],
+            "confidence":item["confidence"] if printed else "probable","spotify":spotify(title,artist)}
     return list(out.values())
 
 def grounded_tracks(raw, data, video=False, *, frames=False, audio=False):
@@ -132,6 +140,10 @@ def grounded_tracks(raw, data, video=False, *, frames=False, audio=False):
     results = []
     for track in normalize_results(raw, available):
         title, artist = track["title"], track["artist"]
+        visual_text=track.pop("_visible_text","")
+        spoken_names=track.pop("_spoken_names","")
+        cover_title=track.pop("_cover_title","")
+        cover_artist=track.pop("_cover_artist","")
         if track["confidence"] == "incertaine":
             continue
         supported, credited = [], []
@@ -143,15 +155,31 @@ def grounded_tracks(raw, data, video=False, *, frames=False, audio=False):
                     supported.append(source)
                     if artist and contains_name(haystack,artist):
                         credited.append(source)
-            elif source in ("texte", "parole") and contains_name(track["evidence"], title):
-                supported.append(source)
-                if artist and "pochette" not in track["sources"] and contains_name(track["evidence"],artist):
-                    credited.append(source)
+            elif source in ("texte", "parole"):
+                transcript=visual_text if source=="texte" else spoken_names
+                direct=contains_name(transcript,title)
+                legacy=not transcript and contains_name(track["evidence"],title)
+                # Some model responses refer to "the title" without repeating
+                # the title. Keep this explicit, timestamped observation as
+                # a probable title only, not an unsupported artist credit.
+                proof=normal(track["evidence"])
+                explicit=not transcript and bool(re.search(r"\b\d{1,2}:\d{2}\b",proof)) and bool(
+                    re.search(r"\b(?:titre|nom du morceau)\b.{0,45}\b(?:écrit|affiché|visible)\b",proof) if source=="texte"
+                    else re.search(r"\b(?:titre|nom du morceau)\b.{0,45}\b(?:prononcé|dit|nommé)\b",proof))
+                if direct or legacy or explicit:
+                    supported.append(source)
+                    if explicit and not (direct or legacy):
+                        track["confidence"]="probable"
+                    if artist and (contains_name(transcript,artist) or
+                      (legacy and "pochette" not in track["sources"] and contains_name(track["evidence"],artist))):
+                        credited.append(source)
         # A cover is never sufficient by itself to identify an individual song.
         if not supported:
             continue
-        cover_match = any(words(c["artist"])==words(artist) and contains_name(track["evidence"],c["title"]) for c in covers)
-        if "pochette" in track["sources"] and artist and cover_match and contains_name(track["evidence"],artist):
+        cover_match = any(words(c["artist"])==words(artist) and (
+            (words(cover_title)==words(c["title"]) and words(cover_artist)==words(artist)) or
+            (contains_name(track["evidence"],c["title"]) and contains_name(track["evidence"],artist))) for c in covers)
+        if "pochette" in track["sources"] and artist and cover_match:
             supported.append("pochette")
             credited.append("pochette")
             track["confidence"]="probable"
@@ -175,6 +203,8 @@ def multi_hint(value):
 
 def minimum_titles(value):
     counts = re.findall(r"\b(\d{1,2})\s*(?:songs?|tracks?|morceaux|titres)\b", value, re.I)
+    if multi_hint(value):
+        counts+=re.findall(r"\btop\s+(\d{1,2})\b",value,re.I)
     return max([int(n) for n in counts] + [2 if multi_hint(value) else 1])
 
 def normalize_results(raw, available):
@@ -207,7 +237,11 @@ def normalize_results(raw, available):
             continue
         out[key] = {"title": title, "artist": artist, "sources": sorted(set(sources)),
                     "confidence": confidence, "evidence": evidence,
-                    "spotify": spotify(title, artist)}
+                    "spotify": spotify(title, artist),
+                    "_visible_text":text(item.get("visible_text"),500),
+                    "_spoken_names":text(item.get("spoken_names"),500),
+                    "_cover_title":text(item.get("cover_title"),180),
+                    "_cover_artist":text(item.get("cover_artist"),180)}
     return list(out.values())
 
 class NoRedirect(HTTPRedirectHandler):
@@ -330,6 +364,17 @@ N'infère jamais un titre de la mélodie, des paroles chantées, d'un genre ou d
 Pour chaque titre, fournis le titre exact et l'artiste seulement s'il est observé ou associé par une
 pochette crédible dans evidence, avec le temps
 approximatif pour une image ou une mention orale. Ne reproduis pas les paroles de chansons.
+IMPORTANT : renseigne visible_text avec le titre EXACTEMENT recopié de l'écran (y compris les petits
+titres numérotés et crédits lisibles), spoken_names avec uniquement les titres/artistes réellement
+prononcés par le présentateur. Mets "" si la source manque. Ne mets jamais une paraphrase
+"le titre est écrit" à la place du texte exact. Pour l'artiste déduit d'une pochette, renseigne
+cover_title et cover_artist avec l'album/single reconnu, et ajoute cette pochette dans albums.
+Dans albums, cover_text contient le texte vraiment lisible sur la pochette ; cover_detail décrit
+les éléments graphiques distinctifs sans répéter uniquement le titre. Ne devine pas une pochette
+à partir du titre du morceau, surtout quand plusieurs artistes ont des titres homonymes.
+Recopie le titre de la liste à l'écran dans list_heading, par exemple "Top 3 ... songs", même si
+des morceaux ne sont pas encore identifiés. Ne considère pas la liste complète avant d'avoir trouvé
+tous les titres annoncés. Si une pochette contredit un artiste supposé, garde le titre sans artiste.
 Utilise source description, texte ou parole selon la preuve observée, et pochette en complément.
 coverage=complete seulement lorsque les indices audio, visuels et textuels disponibles ne suggèrent
 pas de morceau supplémentaire non identifié. Un crédit audio unique n'est pas une preuve de complétude.
@@ -338,14 +383,18 @@ Si un texte est illisible, une proposition manque, plusieurs titres restent poss
 Réponds au format JSON demandé."""
 
 SCHEMA = {"type":"object","properties":{"coverage":{"type":"string","enum":["complete","incomplete","unknown"]},
+    "list_heading":{"type":"string"},
     "tracks":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},
         "artist":{"type":"string"},"sources":{"type":"array","items":{"type":"string","enum":["description","texte","parole","pochette"]}},
-        "confidence":{"type":"string","enum":["forte","probable","incertaine"]},"evidence":{"type":"string"}},
-        "required":["title","artist","sources","confidence","evidence"]}},
+        "confidence":{"type":"string","enum":["forte","probable","incertaine"]},"evidence":{"type":"string"},
+        "visible_text":{"type":"string"},"spoken_names":{"type":"string"},
+        "cover_title":{"type":"string"},"cover_artist":{"type":"string"}},
+        "required":["title","artist","sources","confidence","evidence","visible_text","spoken_names","cover_title","cover_artist"]}},
     "albums":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},
         "artist":{"type":"string"},"confidence":{"type":"string","enum":["forte","probable","incertaine"]},
-        "evidence":{"type":"string"}},"required":["title","artist","confidence","evidence"]}}},
-    "required":["tracks","coverage","albums"]}
+        "evidence":{"type":"string"},"cover_text":{"type":"string"},"cover_detail":{"type":"string"}},
+        "required":["title","artist","confidence","evidence","cover_text","cover_detail"]}}},
+    "required":["tracks","coverage","albums","list_heading"]}
 
 
 def gemini_analyze(data, video=None, *, audio=None, frames=()):
@@ -417,7 +466,7 @@ def credible_completion(raw, tracks, details):
         (words(text(t.get("title"))),words(text(t.get("artist")))) in accepted or
         (not text(t.get("artist")) and words(text(t.get("title"))) in observed_titles)) for t in proposed):
         return False
-    minimum = minimum_titles(" ".join([details.get("description",""), details.get("description_fournie","")]))
+    minimum = minimum_titles(" ".join([details.get("description",""), details.get("description_fournie",""),text(raw.get("list_heading"),200)]))
     if minimum > 1:
         # A credited background track alone cannot fill a slot in an explicit list of proposals.
         presented = sum(bool(set(t["sources"]) & {"description","texte","parole"}) for t in tracks)
@@ -428,6 +477,27 @@ def credible_completion(raw, tracks, details):
 
 def merge_albums(existing, new):
     return list({(words(a["title"]),words(a["artist"])):a for a in existing+new}.values())
+
+def merge_visual_passes(existing, new):
+    """Do not silently choose conflicting AI artist credits for the same title."""
+    for title in {words(t["title"]) for t in existing}&{words(t["title"]) for t in new}:
+        before=[t for t in existing if words(t["title"])==title]
+        after=[t for t in new if words(t["title"])==title]
+        if len(before)!=1 or len(after)!=1:
+            continue
+        a,b=before[0],after[0]
+        if not a["artist"] or not b["artist"] or words(a["artist"])==words(b["artist"]):
+            continue
+        if set(a["sources"]+b["sources"])&{"metadata","shazam"}:
+            continue
+        conflict={"title":a["title"],"artist":"","confidence":"probable",
+                  "sources":sorted(set(a["sources"]+b["sources"])),
+                  "evidence":f'Artistes proposés contradictoires : {a["artist"]} / {b["artist"]}. Titre observé, artiste à vérifier.'[:300],
+                  "spotify":spotify(a["title"],"")}
+        existing=[t for t in existing if t is not a]
+        new=[t for t in new if t is not b]+[conflict]
+    return merge_tracks(existing,new)
+
 
 def make_result(tracks, sources, warnings, resume=None, albums=None):
     notices = list(dict.fromkeys(warnings))
@@ -449,9 +519,13 @@ def diagnostic_summary(raw, tracks, albums):
         if not isinstance(items,list):
             return []
         return [{"title":text(i.get("title"),180),"artist":text(i.get("artist"),180),
-                 "confidence":text(i.get("confidence"),20),"evidence":text(i.get("evidence"),250)}
+                 "confidence":text(i.get("confidence"),20),"evidence":text(i.get("evidence"),250),
+                 "visible_text":text(i.get("visible_text") or i.get("cover_text"),250),
+                 "spoken_names":text(i.get("spoken_names"),250),"cover_title":text(i.get("cover_title"),180),
+                 "cover_artist":text(i.get("cover_artist"),180),"cover_detail":text(i.get("cover_detail"),250)}
                 for i in items[:60] if isinstance(i,dict)]
     return {"status":"response", "coverage":text(raw.get("coverage"),30) if isinstance(raw,dict) else "",
+            "list_heading":text(raw.get("list_heading"),200) if isinstance(raw,dict) else "",
             "tracks":candidates("tracks"),"albums":candidates("albums"),
             "accepted_tracks":len(tracks),"accepted_albums":len(albums)}
 
@@ -473,7 +547,7 @@ def continue_analysis(state, progress, inspect=None):
         covers = grounded_albums(raw,True)
         if inspect:
             inspect("video",diagnostic_summary(raw,observed,covers))
-        tracks = merge_tracks(tracks, observed)
+        tracks = merge_visual_passes(tracks, observed)
         albums = merge_albums(albums,covers)
         sources["video"] = "analysée"
         if not credible_completion(raw, tracks, state["details"]):

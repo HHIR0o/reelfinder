@@ -69,7 +69,11 @@ function mergeTrack(raw,url){
   let old=library.find(x=>keyOf(x)===keyOf(t));
   const sameTitle=library.filter(x=>keyOf({title:x.title,artist:""})===keyOf({title:t.title,artist:""})&&url&&x.origins.includes(url));
   if(!old&&t.artist&&sameTitle.length===1&&!sameTitle[0].artist){old=sameTitle[0];old.artist=t.artist;old.confidence=t.confidence;old.evidence=t.evidence;}
-  if(!old&&!t.artist&&sameTitle.length===1&&sameTitle[0].artist)old=sameTitle[0];
+  if(!old&&!t.artist&&sameTitle.length===1&&sameTitle[0].artist){
+    if(t.evidence.startsWith("Artistes proposés contradictoires")){
+      if(sameTitle[0].origins.length===1){old=sameTitle[0];old.artist="";old.confidence=t.confidence;old.evidence=t.evidence;}
+    }else old=sameTitle[0];
+  }
   if(old){old.origins=[...new Set([...old.origins,...t.origins])];old.sources=[...new Set([...old.sources,...t.sources])];old.added=old.added||t.added;}
   else library.unshift(t);
 }
@@ -105,11 +109,15 @@ function diagnosticPass(label,pass){
     return section;
   }
   const tracks=Array.isArray(pass.tracks)?pass.tracks:[], albums=Array.isArray(pass.albums)?pass.albums:[];
+  if(pass.list_heading)section.append(create("p","small","Liste repérée : "+pass.list_heading));
   section.append(create("p","small",tracks.length+" titre(s) proposé(s) par Gemini, "+pass.accepted_tracks+" retenu(s) ; "+albums.length+" pochette(s) proposée(s), "+pass.accepted_albums+" retenue(s)."));
   for(const [items,type] of [[tracks,"Morceau"],[albums,"Album"]]){
     for(const item of items){
       const p=create("p","diagnostic-candidate");
       p.append(create("strong",null,type+" : "+(item.title||"Sans titre")+(item.artist?" — "+item.artist:"")),create("small",null,[item.confidence,item.evidence].filter(Boolean).join(" · ")));
+      for(const [name,value] of [["Texte recopié",item.visible_text],["Noms prononcés",item.spoken_names],["Pochette associée",[item.cover_title,item.cover_artist].filter(Boolean).join(" — ")],["Indices graphiques",item.cover_detail]]){
+        if(value)p.append(create("small",null,name+" : "+value));
+      }
       section.append(p);
     }
   }
