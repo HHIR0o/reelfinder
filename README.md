@@ -23,6 +23,7 @@ Dans Environment, configurer :
 | APP_ACCESS_KEY | Chaîne aléatoire personnelle de 16 caractères minimum |
 | GEMINI_API_KEY | Clé privée Google AI Studio |
 | GEMINI_MODEL | gemini-3.1-flash-lite (ou modèle gratuit multimodal disponible sur ton compte) |
+| GEMINI_FREE_CONFIRMED | true uniquement après vérification manuelle que le projet Gemini est Free et sans facturation |
 | ENABLE_APIFY | false par défaut : true uniquement après vérification des autorisations de collecte |
 | APIFY_TOKEN | Clé Apify si collecte autorisée et activée |
 
@@ -33,6 +34,10 @@ Si Apify est utilisé, rester sur son offre gratuite sans facturation supplémen
 vérifier que la méthode de collecte est autorisée par Instagram, puis ajouter le token.
 Le backend limite chaque Actor à 0,15 USD et 30 commentaires ; les crédits gratuits
 peuvent être épuisés, et les services tiers peuvent changer de conditions.
+Il vérifie le plan Apify Free et le plafond mensuel de 5 USD avant chaque appel,
+et bloque l'analyse Gemini tant que GEMINI_FREE_CONFIRMED=true n'a pas été
+configuré. Cette confirmation manuelle ne détecte pas un changement ultérieur
+de facturation Gemini : conserver le projet sans compte de facturation.
 Le serveur limite aussi la création à 5 analyses par 24 h par processus (réinitialisé
 si le serveur redémarre). Ce n'est pas une garantie budgétaire durable.
 

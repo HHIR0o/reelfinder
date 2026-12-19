@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from core import reel_url, normalize_results, comment_texts, analyze, video_from_cdn
+from core import reel_url, normalize_results, comment_texts, analyze, video_from_cdn, apify_free_status
 
 class CoreTests(unittest.TestCase):
     def test_normalize_link(self):
@@ -39,5 +39,18 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(res["sources"]["video"],"récupérée")
     def test_cdn_rejects_non_instagram(self):
         with self.assertRaises(ValueError): video_from_cdn("https://127.0.0.1/video.mp4")
+    def test_share_resolution(self):
+        with patch("core.resolve_share",return_value="https://www.instagram.com/reel/DesmpvOC8ka/") as resolve:
+            self.assertEqual(reel_url("https://www.instagram.com/share/JQsNJgr3-"),"https://www.instagram.com/reel/DesmpvOC8ka/")
+            resolve.assert_called_once_with("https://www.instagram.com/share/JQsNJgr3-")
+    def test_apify_paid_plan_blocked(self):
+        with patch.dict("os.environ",{"APIFY_TOKEN":"test"}),patch("core.request_json",return_value={"data":{"plan":{"tier":"STARTER"}}}):
+            self.assertFalse(apify_free_status()["allowed"])
+    def test_apify_free_credits_check(self):
+        with patch.dict("os.environ",{"APIFY_TOKEN":"test"}),patch("core.request_json",side_effect=[{"data":{"plan":{"tier":"FREE"}}},{"data":{"limits":{"maxMonthlyUsageUsd":5},"current":{"monthlyUsageUsd":1}}}]):
+            self.assertEqual(apify_free_status()["remaining"],4)
+    def test_apify_exhausted(self):
+        with patch.dict("os.environ",{"APIFY_TOKEN":"test"}),patch("core.request_json",side_effect=[{"data":{"plan":{"tier":"FREE"}}},{"data":{"limits":{"maxMonthlyUsageUsd":5},"current":{"monthlyUsageUsd":4.99}}}]):
+            self.assertFalse(apify_free_status()["allowed"])
 
 if __name__=="__main__": unittest.main()

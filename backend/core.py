@@ -5,7 +5,7 @@ import re
 import time
 import unicodedata
 from pathlib import Path
-from urllib.parse import urlsplit, quote, urlencode
+from urllib.parse import urlsplit, quote, urlencode, urljoin
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError
 from tempfile import NamedTemporaryFile
@@ -15,10 +15,14 @@ MAX_COMMENTS = 30
 SOURCES = {"description", "texte", "parole", "audio", "commentaire", "metadata"}
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
-def reel_url(value):
+def reel_url(value, *, resolve=True):
     p = urlsplit(value.strip())
     if p.scheme != "https" or p.netloc.lower() not in ("instagram.com", "www.instagram.com"):
         raise ValueError("Utilise un lien HTTPS Instagram public.")
+    if re.fullmatch(r"/share/(?:reel/|p/)?[A-Za-z0-9_-]{3,80}/?", p.path):
+        if not resolve:
+            return "https://www.instagram.com" + p.path
+        return resolve_share("https://www.instagram.com" + p.path)
     match = re.fullmatch(r"/(?:reel|reels|p)/([A-Za-z0-9_-]{3,30})/?", p.path)
     if not match:
         raise ValueError("Lien de Reel ou de publication Instagram non reconnu.")
@@ -72,6 +76,29 @@ class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
 
+def resolve_share(url):
+    """Follow only normal public Instagram redirects. No paid provider used."""
+    for _ in range(5):
+        try:
+            with build_opener(NoRedirect()).open(Request(url, headers={"User-Agent":"ReelFinder/1.1"}), timeout=12) as response:
+                # A non-redirect page is not proof of a canonical Reel.
+                raise ValueError("Lien de partage non résolu. Ouvre-le dans ton navigateur et copie le lien /reel/.")
+        except HTTPError as exc:
+            if exc.code not in (301,302,303,307,308) or not exc.headers.get("Location"):
+                raise ValueError("Instagram ne permet pas de résoudre ce lien de partage. Copie son adresse /reel/.") from None
+            target = urljoin(url, exc.headers["Location"])
+            p = urlsplit(target)
+            if p.scheme != "https" or p.netloc.lower() not in ("instagram.com", "www.instagram.com"):
+                raise ValueError("Redirection Instagram non prise en charge.")
+            if re.fullmatch(r"/(?:reel|reels|p)/[A-Za-z0-9_-]{3,30}/?",p.path):
+                return reel_url(target, resolve=False)
+            if not re.fullmatch(r"/share/(?:reel/|p/)?[A-Za-z0-9_-]{3,80}/?",p.path):
+                raise ValueError("Instagram demande une étape de connexion. Copie le lien /reel/.")
+            url = "https://www.instagram.com"+p.path
+        except (OSError, TimeoutError):
+            raise ValueError("Lien de partage temporairement inaccessible. Copie le lien /reel/.") from None
+    raise ValueError("Trop de redirections. Copie le lien /reel/.")
+
 def request_json(url, payload=None, headers=None, timeout=30):
     h = {"Accept": "application/json", **(headers or {})}
     data = None
@@ -89,7 +116,30 @@ def embedded_caption(url):
     # oEmbed is a display API only. Never treat its HTML as comments or video.
     return text(data.get("title"))
 
+def apify_free_status():
+    """Read-only billing checks. Refuse unknown or paid plans, even if a token is present."""
+    token = os.getenv("APIFY_TOKEN")
+    if not token:
+        return {"allowed":False,"reason":"Token Apify manquant."}
+    headers = {"Authorization":"Bearer "+token}
+    try:
+        user = request_json("https://api.apify.com/v2/users/me", headers=headers, timeout=15)
+        tier = user.get("data",{}).get("plan",{}).get("tier")
+        if tier != "FREE":
+            return {"allowed":False,"reason":"Offre Apify Free non confirmée. Extraction bloquée."}
+        limits = request_json("https://api.apify.com/v2/users/me/limits", headers=headers, timeout=15).get("data",{})
+        limit = limits.get("limits",{}).get("maxMonthlyUsageUsd")
+        used = limits.get("current",{}).get("monthlyUsageUsd")
+        if not isinstance(limit,(int,float)) or not isinstance(used,(int,float)) or not 0 <= used <= limit <= 5:
+            return {"allowed":False,"reason":"Plafond gratuit Apify non vérifiable (5 $ maximum)."}
+        remaining = round(limit-used,3)
+        return {"allowed":remaining >= .15,"remaining":remaining,"reason":"Offre Free confirmée." if remaining >= .15 else "Crédits gratuits insuffisants. Extraction bloquée."}
+    except Exception:
+        return {"allowed":False,"reason":"Vérification de l’offre Apify impossible. Extraction bloquée."}
+
 def actor_run(url, mode, limit):
+    if not apify_free_status()["allowed"]:
+        raise ValueError("L'offre gratuite Apify n'est pas confirmée ou les crédits sont épuisés.")
     token = os.environ["APIFY_TOKEN"]
     endpoint = "https://api.apify.com/v2/actors/apify~instagram-scraper/run-sync-get-dataset-items?"
     query = urlencode({"timeout": 90, "maxItems": limit, "maxTotalChargeUsd": "0.15"})

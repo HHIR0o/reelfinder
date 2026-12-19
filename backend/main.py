@@ -2,11 +2,12 @@ import os
 import secrets
 import time
 import threading
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from core import analyze, reel_url, MAX_VIDEO, GEMINI_MODEL
+from core import analyze, reel_url, MAX_VIDEO, GEMINI_MODEL, apify_free_status
 
 app = FastAPI(title="ReelFinder", docs_url=None, redoc_url=None, openapi_url=None)
 origins = [s.strip() for s in os.getenv("FRONTEND_ORIGINS", "https://hhir0o.github.io").split(",") if s.strip()]
@@ -43,8 +44,11 @@ def health():
 @app.get("/api/config")
 def config(authorization: str = Header(default="")):
     authorize(authorization)
+    enabled = os.getenv("ENABLE_APIFY", "").lower() == "true" and bool(os.getenv("APIFY_TOKEN"))
     return {"gemini": bool(os.getenv("GEMINI_API_KEY")), "model": GEMINI_MODEL,
-            "instagram": os.getenv("ENABLE_APIFY", "").lower() == "true" and bool(os.getenv("APIFY_TOKEN"))}
+            "gemini_free_confirmed": os.getenv("GEMINI_FREE_CONFIRMED","").lower()=="true",
+            "instagram": enabled,
+            "apify_free": apify_free_status() if enabled else {"allowed":False,"reason":"Collecte désactivée."}}
 
 def worker(id_, url, comments, video):
     def progress(stage, sources):
@@ -73,8 +77,10 @@ async def start(url: str = Form(default=""), comments: str = Form(default=""),
     authorize(authorization)
     if not os.getenv("GEMINI_API_KEY"):
         raise HTTPException(503, "La clé GEMINI_API_KEY n'est pas encore configurée sur Render.")
+    if os.getenv("GEMINI_FREE_CONFIRMED","").lower() != "true":
+        raise HTTPException(503, "Mode zéro frais : confirme l'offre Free de Gemini avant de configurer GEMINI_FREE_CONFIRMED=true sur Render.")
     try:
-        canonical = reel_url(url) if url.strip() else ""
+        canonical = await asyncio.to_thread(reel_url,url) if url.strip() else ""
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     if not canonical and not comments.strip() and not video:

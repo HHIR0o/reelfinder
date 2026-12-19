@@ -13,7 +13,9 @@ function message(el, value, error=false){el.hidden=!value;el.textContent=value||
 function normalizeUrl(value){
   if(!value.trim()) return "";
   let u;try{u=new URL(value.trim());}catch{throw Error("Colle une adresse Instagram valide.");}
-  if(u.protocol!=="https:"||!["instagram.com","www.instagram.com"].includes(u.hostname)||u.username||u.password||u.port||!/^\/(reel|reels|p)\/[\w-]{3,30}\/?$/.test(u.pathname))throw Error("Lien Instagram Reel ou publication non valide.");
+  if(u.protocol!=="https:"||!["instagram.com","www.instagram.com"].includes(u.hostname)||u.username||u.password||u.port)throw Error("Lien Instagram Reel ou publication non valide.");
+  if(/^\/share\/(?:reel\/|p\/)?[\w-]{3,80}\/?$/.test(u.pathname))return "https://www.instagram.com"+u.pathname;
+  if(!/^\/(reel|reels|p)\/[\w-]{3,30}\/?$/.test(u.pathname))throw Error("Lien Instagram Reel ou publication non valide.");
   return "https://www.instagram.com/"+u.pathname.split("/")[1].replace(/^reels$/,"reel")+"/"+u.pathname.split("/")[2]+"/";
 }
 function validBackend(value){
@@ -113,7 +115,7 @@ async function req(path,options={},s=settings()){
   return data;
 }
 $("settings-form").onsubmit=e=>{e.preventDefault();try{saveSettings();$("settings").close();}catch(err){message($("config-status"),err.message,true);}};
-$("check-server").onclick=async()=>{const el=$("config-status"),btn=$("check-server");btn.disabled=true;message(el,"Connexion… Render peut prendre une minute pour se réveiller.");try{const s=saveSettings(),r=await req("/api/config",{},s);message(el,"Serveur connecté.\nGemini : "+(r.gemini?"configuré ("+r.model+")":"clé manquante")+"\nCollecte Instagram : "+(r.instagram?"configurée (accès non garanti)":"non configurée"));}catch(err){message(el,err.message,true);}finally{btn.disabled=false;}};
+$("check-server").onclick=async()=>{const el=$("config-status"),btn=$("check-server");btn.disabled=true;message(el,"Connexion… Render peut prendre une minute pour se réveiller.");try{const s=saveSettings(),r=await req("/api/config",{},s);message(el,"Serveur connecté.\nGemini : "+(r.gemini?"configuré ("+r.model+")":"clé manquante")+"\nOffre Gemini gratuite : "+(r.gemini_free_confirmed?"confirmée manuellement":"non confirmée, analyse bloquée")+"\nApify : "+(r.apify_free?.reason||"offre non vérifiée")+(typeof r.apify_free?.remaining==="number"?" Crédit restant : "+r.apify_free.remaining+" $":""));}catch(err){message(el,err.message,true);}finally{btn.disabled=false;}};
 $("paste").onclick=async()=>{try{$("reel-url").value=(await navigator.clipboard.readText()).trim();}catch{message($("form-message"),"Appuie longuement sur le champ pour coller.");$("reel-url").focus();}};
 function setBusy(on){busy=on;$("analyse-button").disabled=on;$("analyse-button").firstElementChild.textContent=on?"Analyse en cours…":"Analyser le Reel";$("progress").hidden=!on;}
 async function poll(id,url){
