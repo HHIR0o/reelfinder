@@ -1,0 +1,15 @@
+const assert=require("node:assert/strict");
+const B=require("../docs/budget.js");
+const now=Date.now(),day=86400000;
+const starts=Array.from({length:6},(_,i)=>({id:String(i),time:now-6000+i}));
+assert.equal(B.check(starts,0,now).allowed,true);
+assert.equal(B.check(starts,6,now).allowed,false);
+assert.equal(B.check(starts,7,now).allowed,true);
+assert.equal(B.check(starts,3,now).nextAt,starts[3].time+day);
+assert.equal(B.recent([{id:"old",time:now-day},...starts],now).length,6);
+assert.equal(B.check(starts,1,now+day).allowed,true);
+assert.equal(B.limit("0"),0);
+assert.equal(B.limit("12"),12);
+assert.equal(B.limit(-5),0);
+assert.equal(B.recent(null,now).length,0);
+console.log("10 tests de limite personnelle réussis.");

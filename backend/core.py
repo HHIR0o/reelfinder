@@ -9,15 +9,35 @@ from pathlib import Path
 from urllib.parse import urlsplit, quote, urlencode, urljoin
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError
+from decimal import Decimal
 from tempfile import NamedTemporaryFile
 from media import extract_media, shazam_scan
 
 MAX_VIDEO = 20 * 1024 * 1024
 SOURCES = {"description", "texte", "parole", "audio", "metadata", "shazam", "pochette"}
-APP_VERSION = "1.7.1"
+APP_VERSION = "1.7.2"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 GEMINI_USAGE=[]
 USAGE_LOCK=threading.Lock()
+
+class ProviderPause(Exception):
+    """A provider's limit or unverifiable free plan: no automatic retry."""
+    def __init__(self, provider, reason, credit=None):
+        super().__init__(reason)
+        self.info = {"provider":provider,"reason":reason}
+        if credit is not None:
+            self.info["credit"] = credit
+
+
+def quota_pause(exc, provider="gemini"):
+    if isinstance(exc, ProviderPause):
+        return exc.info
+    status = getattr(exc,"code",None) or getattr(exc,"status_code",None)
+    if str(status) == "429" or (provider=="apify" and str(status) == "402"):
+        reason = ("Quota Gemini atteint. Vérifie AI Studio et reprends la file après renouvellement."
+                  if provider=="gemini" else "Limite Apify atteinte. Vérifie tes crédits gratuits avant de reprendre.")
+        return {"provider":provider,"reason":reason}
+    return None
 
 
 def gemini_usage():
@@ -318,16 +338,18 @@ def apify_free_status():
         used = limits.get("current",{}).get("monthlyUsageUsd")
         if not isinstance(limit,(int,float)) or not isinstance(used,(int,float)) or not 0 <= used <= limit <= 5:
             return {"allowed":False,"reason":"Plafond gratuit Apify non vérifiable (5 $ maximum)."}
-        remaining = round(limit-used,3)
-        return {"allowed":remaining >= .15,"remaining":remaining,"reason":"Offre Free confirmée." if remaining >= .15 else "Crédits gratuits insuffisants. Extraction bloquée."}
+        available = Decimal(str(limit))-Decimal(str(used))
+        allowed = available >= Decimal("0.15")
+        return {"allowed":allowed,"remaining":round(float(available),3),"reason":"Offre Free confirmée." if allowed else "Crédits gratuits insuffisants (0,15 $ requis pour une extraction)."}
     except Exception:
         return {"allowed":False,"reason":"Vérification de l’offre Apify impossible. Extraction bloquée."}
 
 def actor_run(url, mode, limit):
     if mode != "details" or limit != 1:
         raise ValueError("Seule la récupération des informations du Reel est autorisée.")
-    if not apify_free_status()["allowed"]:
-        raise ValueError("L'offre gratuite Apify n'est pas confirmée ou les crédits sont épuisés.")
+    credit = apify_free_status()
+    if not credit["allowed"]:
+        raise ProviderPause("apify",credit["reason"],credit)
     token = os.environ["APIFY_TOKEN"]
     endpoint = "https://api.apify.com/v2/actors/apify~instagram-scraper/run-sync-get-dataset-items?"
     query = urlencode({"timeout": 90, "maxItems": limit, "maxTotalChargeUsd": "0.15"})
@@ -414,7 +436,8 @@ SCHEMA = {"type":"object","properties":{"coverage":{"type":"string","enum":["com
 def gemini_analyze(data, video=None, *, audio=None, frames=()):
     from google import genai
     from google.genai import types
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options=types.HttpOptions(timeout=90000))
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options=types.HttpOptions(timeout=90000,
+        retry_options=types.HttpRetryOptions(attempts=1)))
     uploaded = None
     path = None
     try:
@@ -453,7 +476,7 @@ def gemini_analyze(data, video=None, *, audio=None, frames=()):
                 entry.update(tokens=int(getattr(usage,"total_token_count",0) or 0),success=True)
         except Exception as exc:
             with USAGE_LOCK:
-                entry["limited"]=getattr(exc,"code",None)==429
+                entry["limited"]=bool(quota_pause(exc))
             raise
         return json.loads(response.text or "{}")
     finally:
@@ -527,7 +550,7 @@ def merge_visual_passes(existing, new):
     return merge_tracks(existing,new)
 
 
-def make_result(tracks, sources, warnings, resume=None, albums=None):
+def make_result(tracks, sources, warnings, resume=None, albums=None, pause=None):
     notices = list(dict.fromkeys(warnings))
     if not tracks:
         notices.append("Aucun morceau identifié de manière fiable. Tu peux importer la vidéo si elle n'a pas été accessible.")
@@ -537,6 +560,9 @@ def make_result(tracks, sources, warnings, resume=None, albums=None):
               "can_continue": bool(resume), "remaining": ["Vidéo complète"] if resume else []}
     if resume:
         result["_resume"] = resume  # Private server state. Never returned to the browser.
+    if pause:
+        result["quota_pause"]=pause
+        result["warnings"].append(pause["reason"])
     return result
 
 
@@ -583,11 +609,15 @@ def continue_analysis(state, progress, inspect=None):
         sources["video"] = "analysée"
         if not credible_completion(raw, tracks, state["details"]):
             warnings.append("Des morceaux peuvent rester non identifiés malgré l'analyse complète.")
-    except Exception:
+    except Exception as exc:
         if inspect:
             inspect("video", {"status":"failed"})
         sources["video"] = "analyse indisponible"
         warnings.append("L'analyse complète avec Gemini n'a pas abouti (quota, service ou format). Les résultats précédents sont conservés.")
+        pause=quota_pause(exc)
+        if pause:
+            sources["video"]="en pause (quota Gemini)"
+            return make_result(tracks,sources,warnings,state,albums,pause)
     return make_result(tracks, sources, warnings, albums=albums)
 
 
@@ -596,6 +626,7 @@ def analyze(url, manual_description, manual_video, progress, inspect=None, *, mo
                "fingerprint":"non analysée", "sample":"non analysés", "video":"non analysée"}
     details = {"description":"", "description_fournie":manual_description.strip()[:16000], "audio_instagram":None}
     warnings, tracks, albums, row = [], [], [], {}
+    pause=None
     enabled = os.getenv("ENABLE_APIFY", "").lower() == "true" and bool(os.getenv("APIFY_TOKEN"))
     progress("Recherche du titre audio et de la description Instagram", sources)
     if initial:
@@ -616,8 +647,14 @@ def analyze(url, manual_description, manual_video, progress, inspect=None, *, mo
                 details["audio_instagram"] = {"title":credited["title"],"artist":credited["artist"]}
                 sources["metadata"] = f'{credited["title"]} — {credited["artist"]}'
                 tracks = [credited]
-        except Exception:
-            warnings.append("Récupération des métadonnées via Apify impossible.")
+        except Exception as exc:
+            blocked=quota_pause(exc,"apify")
+            if blocked and not (manual_description.strip() or manual_video):
+                raise ProviderPause(blocked["provider"],blocked["reason"],blocked.get("credit")) from None
+            warnings.append(blocked["reason"]+" Utilisation des données importées." if blocked else "Récupération des métadonnées via Apify impossible.")
+            if blocked:
+                # Manual inputs remain usable even when Instagram extraction is unavailable.
+                sources["metadata"]="collecte Apify bloquée"
     if not initial and url and not details["description"]:
         try: details["description"] = embedded_caption(url)
         except Exception: pass
@@ -633,12 +670,15 @@ def analyze(url, manual_description, manual_video, progress, inspect=None, *, mo
                 seen=grounded_tracks(raw,data)
                 tracks=merge_tracks(tracks,seen)
                 if inspect: inspect("sample",diagnostic_summary(raw,seen,[]))
-            except Exception:
+            except Exception as exc:
                 warnings.append("Gemini description indisponible.")
+                pause=quota_pause(exc)
+                if pause:
+                    sources["sample"]="en pause (quota Gemini)"
         can_continue=bool(manual_video or isinstance(row.get("videoUrl"),str))
         resume={"quick":True,"url":url,"manual_description":manual_description,"video":manual_video,
                 "row":row,"tracks":tracks,"albums":albums,"sources":sources,"warnings":warnings,"details":details} if can_continue else None
-        result=make_result(tracks,sources,warnings,resume,albums)
+        result=make_result(tracks,sources,warnings,resume,albums,pause)
         result["remaining"]=["Audio, images et vidéo"] if resume else []
         result["mode"]="quick"
         return result
@@ -704,11 +744,14 @@ def analyze(url, manual_description, manual_video, progress, inspect=None, *, mo
             completion = credible_completion(raw, tracks, details)
             if frames or audio:
                 sources["sample"] = f'{len(frames)} image(s)' + (" + parole" if audio else "")
-        except Exception:
+        except Exception as exc:
             if inspect:
                 inspect("sample", {"status":"failed"})
             ai_failed = True
             sources["sample"] = "analyse indisponible"
+            pause=quota_pause(exc)
+            if pause:
+                sources["sample"]="en pause (quota Gemini)"
             warnings.append("L'analyse Gemini des indices n'a pas abouti. Les correspondances audio restent disponibles.")
     if video:
         state = {"tracks":tracks,"albums":albums,"sources":sources,"warnings":warnings,"details":details,"video":video}
@@ -717,7 +760,7 @@ def analyze(url, manual_description, manual_video, progress, inspect=None, *, mo
         if (mode!="deep" and completion and frames and not partial) or ai_failed:
             sources["video"] = "à la demande"
             extra = "Vidéo complète non analysée. Tu peux poursuivre pour vérifier les passages manquants."
-            return make_result(tracks, sources, warnings + [extra], state, albums)
+            return make_result(tracks, sources, warnings + [extra], state, albums,pause)
         return continue_analysis(state, progress, inspect)
-    return make_result(tracks, sources, warnings, albums=albums)
+    return make_result(tracks, sources, warnings, albums=albums,pause=pause)
 

@@ -40,8 +40,13 @@ Il vérifie le plan Apify Free et le plafond mensuel de 5 USD avant chaque appel
 et bloque l'analyse Gemini tant que GEMINI_FREE_CONFIRMED=true n'a pas été
 configuré. Cette confirmation manuelle ne détecte pas un changement ultérieur
 de facturation Gemini : conserver le projet sans compte de facturation.
-Le serveur limite aussi la création à 5 analyses par 24 h par processus (réinitialisé
-si le serveur redémarre). Ce n'est pas une garantie budgétaire durable.
+La limite fixe de cinq analyses a été supprimée. Le serveur conserve une analyse à
+la fois et la vérification Apify avant chaque extraction. En cas de quota Gemini
+ou de crédits Apify insuffisants, la file est suspendue ; la reprise est manuelle
+pour éviter les appels répétés. Le réglage facultatif « Limite personnelle » (0 =
+illimité) compte les tentatives de nouvelles analyses sur 24 h glissantes, dans le
+stockage local de chaque appareil ; il ne s'applique ni au cache ni aux reprises
+d'une analyse déjà lancée. Ce n'est pas un plafond de facturation global.
 
 ## 3. Téléphone
 
@@ -125,6 +130,17 @@ Une attribution d'artiste contradictoire entre deux analyses visuelles reste à 
   un seul lecteur à la fois, sans clé supplémentaire ni téléchargement de musique.
   La disponibilité et la durée de lecture dépendent du fournisseur et de la
   session du navigateur. Les titres non identifiés précisément n'ont pas d'extrait.
+
+### Nouveautés 1.7.2
+
+- Plus de plafond fixe à cinq analyses. Limite personnelle facultative,
+  persistée sur l'appareil, avec compteur des lancements.
+- File mise en pause sur une réponse de quota, même si Gemini a fourni
+  des résultats partiels. Pas de nouvelle tentative automatique ; les morceaux
+  déjà reconnus sont conservés et les étapes restantes peuvent être reprises
+  si l'état temporaire du serveur existe encore.
+- Une analyse provenant du cache reste consultable lorsque la file est en pause.
+  Les résultats interrompus par un quota ne remplacent pas le cache complet.
 L'échantillonnage local couvre au maximum 180 secondes et les extraits brefs peuvent être manqués.
 La vidéo complète n'est analysée que si les indices sont insuffisants, ou à la demande
 via Continuer à analyser. La reprise utilise les informations précédentes sans nouvelle

@@ -6,10 +6,10 @@
 <meta name="theme-color" content="#141613">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="description" content="Retrouve les musiques présentées dans tes Reels.">
-<link rel="manifest" href="./manifest.webmanifest?v=11">
+<link rel="manifest" href="./manifest.webmanifest?v=12">
 <link rel="apple-touch-icon" href="./icon-192.png">
 <link rel="icon" href="./icon-192.png">
-<link rel="stylesheet" href="./style.css?v=11">
+<link rel="stylesheet" href="./style.css?v=12">
 <title>ReelFinder</title>
 </head>
 <body>
@@ -55,6 +55,7 @@
       </form>
       <section id="queue-panel" class="panel queue-panel" hidden aria-live="polite">
         <div class="section-head"><h2>File d'attente</h2><button id="queue-play" class="text-btn" type="button">Pause</button></div>
+        <p id="queue-pause-reason" class="message" hidden></p>
         <div id="queue-list"></div>
       </section>
       <section id="result-panel" class="results" hidden aria-live="polite"></section>
@@ -96,14 +97,21 @@
     <p id="config-status" class="message" role="status" hidden></p>
     <div class="credits-panel"><h3>Quotas gratuits</h3><div class="credit-row"><span>Apify · crédit restant</span><strong id="apify-credit">À actualiser</strong></div><div class="credit-row"><span>Gemini · requêtes / 24 h</span><strong id="gemini-requests">—</strong></div><div class="credit-row"><span>Gemini · tokens reçus / 24 h</span><strong id="gemini-tokens">—</strong></div><p id="credit-note" class="small muted">Le compteur Gemini est local au serveur depuis son dernier redémarrage, pas un solde officiel.</p><a class="text-btn" target="_blank" rel="noopener noreferrer" href="https://aistudio.google.com/usage">Voir les limites réelles dans AI Studio ↗</a></div>
     <div class="credits-panel"><h3>Cache des Reels</h3><p class="small muted" id="cache-count">0 analyse en cache</p><button id="clear-cache" class="secondary" type="button">Vider le cache</button><p class="small muted">Ne supprime ni les analyses enregistrées ni les morceaux de ta bibliothèque.</p></div>
+    <div class="credits-panel"><h3>Limite personnelle</h3>
+      <label for="daily-limit">Nouvelles analyses sur 24 h</label>
+      <input id="daily-limit" type="number" inputmode="numeric" min="0" step="1" value="0" required>
+      <div class="credit-row"><span>Analyses lancées sur cet appareil</span><strong id="daily-count">0 / illimité</strong></div>
+      <p class="small muted">0 = illimité. Les tentatives lancées sont comptées sur 24 h glissantes, même après redémarrage du serveur. Le cache et les reprises d'une analyse ne comptent pas. Les protections des offres gratuites restent actives.</p>
+    </div>
     <button class="primary" type="submit">Enregistrer <span>→</span></button>
     <div class="install-note"><strong>Installer l'application</strong><p>Android : menu du navigateur → Installer. iPhone : Safari → Partager → Sur l'écran d'accueil.</p><button id="install" type="button" class="secondary" hidden>Installer ReelFinder</button></div>
-    <p class="app-version" aria-label="Version de ReelFinder">Version 1.7.1</p>
+    <p class="app-version" aria-label="Version de ReelFinder">Version 1.7.2</p>
   </form>
 </dialog>
 <script src="./config.js"></script>
-<script src="./share.js?v=11"></script>
-<script src="./library.js?v=11"></script>
-<script src="./app.js?v=11" defer></script>
+<script src="./share.js?v=12"></script>
+<script src="./library.js?v=12"></script>
+<script src="./budget.js?v=12"></script>
+<script src="./app.js?v=12" defer></script>
 </body>
 </html>

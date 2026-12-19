@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from core import analyze, continue_analysis, reel_url, MAX_VIDEO, GEMINI_MODEL, APP_VERSION, apify_free_status, gemini_usage, words
+from core import analyze, continue_analysis, reel_url, MAX_VIDEO, GEMINI_MODEL, APP_VERSION, apify_free_status, gemini_usage, words, quota_pause
 from catalog import enrich_tracks
 from pydantic import BaseModel
 
@@ -121,6 +121,11 @@ def worker(id_, url=None, description="", video=None, state=None, mode="smart"):
                 result["continue_until"] = job["expires"]
             prune_jobs(time.time())
     except Exception as exc:
+        pause=quota_pause(exc)
+        if pause:
+            with lock:
+                jobs[id_].update(status="blocked",stage=pause["reason"],quota_pause=pause,gemini_usage=gemini_usage(),created=time.time())
+            return
         status = getattr(exc, "code", None)
         if status == 429:
             message = "Quota Gemini atteint. Réessaie après renouvellement du quota."
@@ -169,8 +174,6 @@ async def start(url: str = Form(default=""),
         now = time.time()
         prune_jobs(now)
         starts[:] = [t for t in starts if now - t < 86400]
-        if len(starts) >= 5:
-            raise HTTPException(429, "Limite locale de 5 analyses par jour atteinte.")
         if any(j["status"] == "running" for j in jobs.values()):
             raise HTTPException(409, "Une analyse est déjà en cours.")
         id_ = secrets.token_urlsafe(24)

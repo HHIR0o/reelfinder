@@ -3,6 +3,8 @@ const $ = id => document.getElementById(id);
 let library = [], analyses = [], filter = "all", busy = false, installEvent;
 let queue=[], analysisCache=[], queuePaused=false, showAllHistory=false, undoTimer, currentResultId=null, lastCredits=null, catalogBusy=false;
 let activePreview=null;
+let analysisStarts=[],queuePauseReason="";
+const dailyLimit=()=>ReelBudget.limit(localStorage.getItem("rf-daily-limit"));
 const MODES={quick:"Rapide",smart:"Intelligent",deep:"Approfondi"};
 const DEFAULT_BACKEND = window.REEL_CONFIG?.backend || "";
 const settings = () => ({ backend: localStorage.getItem("rf-backend") || DEFAULT_BACKEND, code: localStorage.getItem("rf-code") || "" });
@@ -39,11 +41,12 @@ let db;
 async function load(){
   db=await openDb();
   const item=await new Promise((res,rej)=>{const r=db.transaction("data").objectStore("data").get("state");r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);});
-  if(item){library=(item.library||[]).map(safeTrack).filter(Boolean);analyses=item.analyses||[];queue=Array.isArray(item.queue)?item.queue:[];analysisCache=Array.isArray(item.analysisCache)?item.analysisCache:[];queuePaused=!!item.queuePaused;lastCredits=item.lastCredits||null;}
+  if(item){library=(item.library||[]).map(safeTrack).filter(Boolean);analyses=item.analyses||[];queue=Array.isArray(item.queue)?item.queue:[];analysisCache=Array.isArray(item.analysisCache)?item.analysisCache:[];queuePaused=!!item.queuePaused;lastCredits=item.lastCredits||null;analysisStarts=ReelBudget.recent(item.analysisStarts);queuePauseReason=typeof item.queuePauseReason==="string"?item.queuePauseReason:"";}
 }
 async function persist(){
   if(!db)throw Error("Le stockage local est indisponible.");
-  await new Promise((res,rej)=>{const tx=db.transaction("data","readwrite");tx.objectStore("data").put({library,analyses,queue,analysisCache,queuePaused,lastCredits},"state");tx.oncomplete=res;tx.onerror=()=>rej(tx.error);tx.onabort=()=>rej(tx.error);});
+  analysisStarts=ReelBudget.recent(analysisStarts);
+  await new Promise((res,rej)=>{const tx=db.transaction("data","readwrite");tx.objectStore("data").put({library,analyses,queue,analysisCache,queuePaused,lastCredits,analysisStarts,queuePauseReason},"state");tx.oncomplete=res;tx.onerror=()=>rej(tx.error);tx.onabort=()=>rej(tx.error);});
 }
 function tab(name){
   closePreview();
@@ -313,11 +316,15 @@ function renderCredits(){
   $("gemini-tokens").textContent=Number.isFinite(c.gemini_usage?.tokens)?c.gemini_usage.tokens.toLocaleString("fr-BE"):"—";
   $("credit-note").textContent=(c.gemini_usage?.limited?"Quota Gemini atteint lors d'une requête récente. ":"")+"Compteurs locaux sur 24 h, réinitialisés au redémarrage du serveur. Le quota officiel est dans AI Studio."+(c.checked?" Apify actualisé à "+new Date(c.checked).toLocaleTimeString("fr-BE",{hour:"2-digit",minute:"2-digit"})+".":"");
   $("cache-count").textContent=analysisCache.length+" analyse(s) en cache";
+  const budget=ReelBudget.check(analysisStarts,dailyLimit());
+  $("daily-count").textContent=budget.count+" / "+(budget.limit||"illimité");
 }
-function showSettings(){const s=settings();$("backend-url").value=s.backend;$("access-code").value=s.code;message($("config-status"),"");renderCredits();$("settings").showModal();}
+function showSettings(){const s=settings();$("backend-url").value=s.backend;$("access-code").value=s.code;$("daily-limit").value=String(dailyLimit());message($("config-status"),"");renderCredits();$("settings").showModal();}
 $("settings-open").onclick=showSettings;$("settings-close").onclick=()=>$("settings").close();
 function saveSettings(){
-  const endpoint=validBackend($("backend-url").value.trim());localStorage.setItem("rf-backend",endpoint);localStorage.setItem("rf-code",$("access-code").value.trim());return {backend:endpoint,code:$("access-code").value.trim()};
+  const endpoint=validBackend($("backend-url").value.trim()),max=Number($("daily-limit").value);
+  if(!Number.isSafeInteger(max)||max<0)throw Error("La limite doit être un nombre entier positif ou 0 pour illimité.");
+  localStorage.setItem("rf-backend",endpoint);localStorage.setItem("rf-code",$("access-code").value.trim());localStorage.setItem("rf-daily-limit",String(max));renderCredits();return {backend:endpoint,code:$("access-code").value.trim()};
 }
 async function req(path,options={},s=settings()){
   const backend=validBackend(s.backend);const response=await fetch(backend+path,{...options,headers:{Authorization:"Bearer "+s.code,...options.headers},cache:"no-store",signal:AbortSignal.timeout(120000)});
@@ -331,7 +338,7 @@ $("clear-cache").onclick=async()=>{analysisCache=[];await persist();renderCredit
 $("paste").onclick=async()=>{try{$("reel-url").value=(await navigator.clipboard.readText()).trim();}catch{message($("form-message"),"Appuie longuement sur le champ pour coller.");$("reel-url").focus();}};
 function setBusy(on){busy=on;$("analyse-button").firstElementChild.textContent=on?"Ajouter à la file d'attente":"Analyser le Reel";$("progress").hidden=!on;renderQueue();}
 function cacheResult(r,url,original,mode,id){
-  if(!url||!r.tracks?.length)return;
+  if(!url||!r.tracks?.length||r.quota_pause)return;
   const copy={...r,can_continue:false,remaining:[],continue_until:null,inspection_until:null};
   const urls=[...new Set([url,original].filter(Boolean))];
   analysisCache=analysisCache.filter(c=>!(c.mode===mode&&c.urls?.some(u=>urls.includes(u))));
@@ -351,36 +358,61 @@ async function restoreCache(item,cached){
 function renderQueue(){
   const panel=$("queue-panel"),list=$("queue-list");panel.hidden=!queue.length;list.replaceChildren();
   $("queue-play").textContent=queuePaused?"Reprendre":"Pause";
+  message($("queue-pause-reason"),queuePaused?queuePauseReason:"");
   for(const item of queue){
     const row=create("div","queue-row"),body=create("div");
     const label=item.url?item.url.replace("https://www.instagram.com/","Instagram · "):"Vidéo / description importée";
     body.append(create("strong",null,label),create("small",null,(item.status==="active"?"Analyse en cours":item.status==="starting"?"Connexion":item.status==="failed"?"À relancer":item.status==="uncertain"?"À vérifier":"En attente")+" · "+(MODES[item.mode]||"Intelligent")+(item.error?" · "+item.error:"")));
     row.append(body);
     if(!["active","starting"].includes(item.status)){
-      if(["failed","uncertain"].includes(item.status)){const retry=create("button","text-btn","Relancer");retry.type="button";retry.onclick=async()=>{item.status="pending";item.error="";queuePaused=false;await persist();renderQueue();runQueue();};row.append(retry);}
+      if(["failed","uncertain"].includes(item.status)){const retry=create("button","text-btn","Relancer");retry.type="button";retry.onclick=async()=>{item.status="pending";item.error="";delete item.jobId;queuePaused=false;queuePauseReason="";await persist();renderQueue();runQueue();};row.append(retry);}
       const remove=create("button","text-btn","Retirer");remove.type="button";remove.onclick=async()=>{queue=queue.filter(q=>q.id!==item.id);await persist();renderQueue();};row.append(remove);
     }
     list.append(row);
   }
 }
-$("queue-play").onclick=async()=>{queuePaused=!queuePaused;await persist();renderQueue();if(!queuePaused)runQueue();};
+function pauseQueue(reason){
+  queuePaused=true;queuePauseReason=reason;
+}
+function applyQuotaPause(pause,usage){
+  lastCredits={...(lastCredits||{})};
+  if(pause?.credit)lastCredits.apify_free=pause.credit;
+  if(usage)lastCredits.gemini_usage=usage;
+  pauseQueue(pause?.reason||"Quota atteint. Réessaie après renouvellement.");
+  renderCredits();renderQueue();message($("form-message"),queuePauseReason,true);
+}
+$("queue-play").onclick=async()=>{queuePaused=!queuePaused;queuePauseReason=queuePaused?"File mise en pause manuellement.":"";await persist();renderQueue();if(!queuePaused)runQueue();};
 async function runQueue(){
   if(busy||catalogBusy||queuePaused)return;
   const item=queue.find(q=>q.status==="pending");
   if(!item)return;
-  setBusy(true);let completed=false;
+  setBusy(true);let completed=false,reservation=null,accepted=false;
   try{
     const cached=cachedFor(item);
     if(cached){await restoreCache(item,cached);completed=true;return;}
-    item.status="starting";await persist();renderQueue();
+    const budget=ReelBudget.check(analysisStarts,dailyLimit());
+    if(!budget.allowed){
+      pauseQueue("Limite personnelle atteinte ("+budget.count+"/"+budget.limit+"). Disponible après "+new Date(budget.nextAt).toLocaleString("fr-BE")+". Tu peux modifier la limite dans les réglages.");
+      message($("form-message"),queuePauseReason,true);return;
+    }
+    // Reserve before sending the request: an interrupted connection may still have started a job.
+    reservation={id:crypto.randomUUID(),time:Date.now()};analysisStarts.push(reservation);
+    item.status="starting";item.error="";delete item.jobId;await persist();renderQueue();renderCredits();
     $("stage").textContent="Connexion au serveur… (jusqu'à une minute)";renderSources($("live-sources"),{});message($("form-message"),"");
     const form=new FormData();form.append("url",item.url);form.append("description",item.description||"");form.append("mode",item.mode);if(item.video)form.append("video",item.video,item.video.name||"video.mp4");
     const r=await req("/api/jobs",{method:"POST",body:form});
+    accepted=true;
     item.status="active";item.jobId=r.id;item.canonical=r.url;localStorage.setItem("rf-job",JSON.stringify({id:r.id,url:r.url,queueId:item.id}));await persist();renderQueue();
     await poll(r.id,r.url,item);completed=true;
   }catch(err){
-    item.status="failed";item.error=err.message;queuePaused=true;
-    if(!err.status&&item.jobId){item.status="uncertain";item.error="Connexion interrompue ; vérifie avant de relancer.";}
+    if(reservation&&!accepted&&[400,401,403,404,409,413,422,429,503].includes(err.status))analysisStarts=analysisStarts.filter(e=>e.id!==reservation.id);
+    if(err.quotaPause||err.status===429){
+      item.status="pending";item.error=err.message;delete item.jobId;applyQuotaPause(err.quotaPause||{reason:err.message},err.geminiUsage);
+    }else{
+      item.status="failed";item.error=err.message;pauseQueue(err.message);
+      if(!err.status&&reservation){item.status="uncertain";item.error="Connexion interrompue ; vérifie avant de relancer.";}
+    }
+    renderCredits();
     message($("form-message"),err.message,true);
   }finally{
     if(completed)queue=queue.filter(q=>q.id!==item.id);
@@ -392,6 +424,7 @@ async function poll(id,url,item=null){
   for(let i=0;i<180;i++){
     let job;try{job=await req("/api/jobs/"+encodeURIComponent(id));}catch(e){if(!e.status||e.status>=500){$("stage").textContent="Reconnexion au serveur…";await sleep(3500);continue;}throw e;}
     $("stage").textContent=job.stage;renderSources($("live-sources"),job.sources);
+    if(job.status==="blocked")throw Object.assign(Error(job.stage),{status:429,quotaPause:job.quota_pause,geminiUsage:job.gemini_usage});
     if(job.status==="error")throw Error(job.stage);
     if(job.status==="done"){
       const r=job.result; r.tracks=(r.tracks||[]).map(safeTrack).filter(Boolean); r.albums=safeAlbums(r.albums);
@@ -402,7 +435,11 @@ async function poll(id,url,item=null){
       if(!(item?.video||item?.description)&&!(old?.manual))cacheResult(r,url,original,mode,id);
       analyses[0].manual=!!(item?.video||item?.description||old?.manual);
       if(r.gemini_usage){lastCredits={...(lastCredits||{}),gemini_usage:r.gemini_usage};renderCredits();}
-      await persist();renderRecent();renderLibrary();renderResult(r,url,id);localStorage.removeItem("rf-job");return;
+      if(r.quota_pause)applyQuotaPause(r.quota_pause,r.gemini_usage);
+      await persist();renderRecent();renderLibrary();renderResult(r,url,id);localStorage.removeItem("rf-job");
+      if(r.quota_pause&&item&&!r.tracks.length&&!r.albums.length&&!r.can_continue)
+        throw Object.assign(Error(r.quota_pause.reason),{status:429,quotaPause:r.quota_pause,geminiUsage:r.gemini_usage});
+      return;
     }
     await sleep(2500);
   }
@@ -419,20 +456,28 @@ async function continueResult(id,url,result,btn){
     await poll(r.id,r.url);
   }catch(err){
     if(err.status===404){result.can_continue=false;result.remaining=[];await persist();renderResult(result,url,id);}
+    if(err.quotaPause||err.status===429){applyQuotaPause(err.quotaPause||{reason:err.message},err.geminiUsage);await persist();}
     message($("form-message"),err.message,true);localStorage.removeItem("rf-job");
   }finally{setBusy(false);btn.disabled=false;runQueue();}
 }
 $("analysis-form").onsubmit=async e=>{
   e.preventDefault();message($("form-message"),"");
   try{
-    const s=settings();if(!s.backend||!s.code){showSettings();throw Error("Renseigne ton serveur et le code d’accès dans les réglages.");}
     const url=normalizeUrl($("reel-url").value), description=$("description").value.trim(), video=$("video").files[0],mode=$("analysis-mode").value,force=$("force-analysis").checked;
     if(!url&&!description&&!video)throw Error("Ajoute un lien Instagram, une vidéo ou une description.");
     if(video&&video.size>20*1024*1024)throw Error("Vidéo trop volumineuse (20 Mo maximum).");
+    const item={id:crypto.randomUUID(),url,description,video:video||null,mode,force,status:"pending"};
+    const cached=cachedFor(item);
+    if(cached){
+      await restoreCache(item,cached);
+      $("reel-url").value="";$("force-analysis").checked=false;
+      message($("form-message"),"Analyse restaurée du cache, sans quota consommé.");return;
+    }
+    const s=settings();if(!s.backend||!s.code){showSettings();throw Error("Renseigne ton serveur et le code d’accès dans les réglages.");}
     if(queue.length>=8)throw Error("La file d'attente est pleine (8 Reels maximum).");
     if(url&&queue.some(q=>q.url===url&&q.mode===mode&&!["failed","uncertain"].includes(q.status)))throw Error("Ce Reel est déjà dans la file d'attente.");
     if(video&&queue.some(q=>q.video))throw Error("Une vidéo importée est déjà en attente.");
-    queue.push({id:crypto.randomUUID(),url,description,video:video||null,mode,force,status:"pending"});
+    queue.push(item);
     localStorage.setItem("rf-mode",mode);$("reel-url").value="";$("description").value="";$("video").value="";$("force-analysis").checked=false;
     await persist();renderQueue();if(busy||queuePaused)message($("form-message"),"Reel ajouté à la file d'attente.");
     runQueue();
@@ -447,6 +492,10 @@ if("serviceWorker"in navigator)navigator.serviceWorker.register("./sw.js").catch
 (async()=>{try{await load();renderRecent();renderLibrary();renderCredits();renderQueue();const mode=localStorage.getItem("rf-mode");if(MODES[mode])$("analysis-mode").value=mode;}catch{message($("form-message"),"Stockage local indisponible. Vérifie les réglages du navigateur.",true);}
  receiveSharedLink();
  const pending=localStorage.getItem("rf-job");
- if(pending){let item;try{const j=JSON.parse(pending);item=queue.find(q=>q.id===j.queueId);await poll(j.id,j.url,item);if(item)queue=queue.filter(q=>q!==item);}catch(e){if(item){item.status="failed";item.error=e.message;queuePaused=true;}message($("form-message"),e.message,true);}finally{localStorage.removeItem("rf-job");setBusy(false);}}
- queue.forEach(q=>{if(["starting","active"].includes(q.status)){q.status="uncertain";q.error="Analyse interrompue. Relance seulement si nécessaire.";queuePaused=true;}});
+ if(pending){let item;try{const j=JSON.parse(pending);item=queue.find(q=>q.id===j.queueId);await poll(j.id,j.url,item);if(item)queue=queue.filter(q=>q!==item);}catch(e){
+   if(e.quotaPause||e.status===429){if(item){item.status="pending";item.error=e.message;delete item.jobId;}applyQuotaPause(e.quotaPause||{reason:e.message},e.geminiUsage);}
+   else if(item){item.status="failed";item.error=e.message;pauseQueue(e.message);}
+   message($("form-message"),e.message,true);
+ }finally{localStorage.removeItem("rf-job");setBusy(false);}}
+ queue.forEach(q=>{if(["starting","active"].includes(q.status)){q.status="uncertain";q.error="Analyse interrompue. Relance seulement si nécessaire.";pauseQueue(q.error);}});
  if(db)await persist();renderQueue();runQueue();})();
