@@ -7,10 +7,12 @@ import shutil
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
+from email.message import Message
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 from core import (reel_url, normalize_results, analyze, continue_analysis, video_from_cdn,
                   apify_free_status, instagram_audio, grounded_tracks, grounded_albums, actor_run, shazam_tracks,
-                  credible_completion, merge_visual_passes)
+                  credible_completion, merge_visual_passes, recover_video, CDNVideoError, MAX_VIDEO)
 from media import clip_windows, audio_clips, recognized_track, extract_media
 
 URL = 'https://www.instagram.com/reel/abc/'
@@ -166,6 +168,75 @@ class CoreTests(unittest.TestCase):
             result=analyze(URL,'',None,lambda *_:None)
         self.assertEqual(result['tracks'],[])
         self.assertFalse(result['can_continue'])
+    def test_missing_media_reports_incomplete_without_gemini_or_second_collection(self):
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[{}]) as scrape,patch('core.embedded_caption',return_value=''),patch('core.gemini_analyze') as ai:
+            result=analyze(URL,'',None,lambda *_:None)
+        self.assertEqual(result['outcome'],'incomplete')
+        self.assertEqual(result['media_status'],'no_item')
+        self.assertEqual(result['sources']['video'],'non accessible')
+        self.assertFalse(result['can_continue'])
+        scrape.assert_called_once();ai.assert_not_called()
+
+    def test_missing_video_distinct_from_missing_post(self):
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[{'caption':'Music'}]) as scrape,patch('core.gemini_analyze',return_value=EMPTY):
+            result=analyze(URL,'',None,lambda *_:None)
+        self.assertEqual(result['media_status'],'not_provided')
+        self.assertEqual(result['outcome'],'incomplete')
+        scrape.assert_called_once()
+
+    def test_alternate_encoding_from_same_response_recovers_video(self):
+        row=dict(ROW,videoVersions=[{'url':'https://a.cdninstagram.com/smaller.mp4'}])
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[row]) as scrape,patch('core.video_from_cdn',side_effect=[CDNVideoError('too_large'),VIDEO]) as download,patch('core.extract_media',return_value=MEDIA) as extract,patch('core.shazam_scan',return_value=SCAN),patch('core.gemini_analyze',return_value=COMPLETE):
+            result=analyze(URL,'',None,lambda *_:None)
+        self.assertEqual(result['media_status'],'downloaded')
+        self.assertEqual(result['outcome'],'matched')
+        scrape.assert_called_once();extract.assert_called_once_with(VIDEO)
+        self.assertEqual(download.call_count,2)
+
+    def test_refused_or_rate_limited_video_not_retried(self):
+        row=dict(ROW,videoVersions=[{'url':'https://b.fbcdn.net/another.mp4'}])
+        for status in (401,403,429):
+            with patch('core.video_from_cdn',side_effect=HTTPError(ROW['videoUrl'],status,'private response',None,None)) as download:
+                self.assertEqual(recover_video(row),(None,'access_denied'))
+                download.assert_called_once()
+
+    def test_recovery_rejects_unsafe_urls_and_ignores_unrelated_content(self):
+        row={'videoUrl':'https://evil.example/secret.mp4','latestComments':[{'videoUrl':ROW['videoUrl']}],
+             'audioUrl':ROW['videoUrl'],'childPosts':[{'videoUrl':ROW['videoUrl']}]}
+        with patch('core.video_from_cdn') as download:
+            self.assertEqual(recover_video(row),(None,'bad_url'))
+            download.assert_not_called()
+
+    def test_nested_video_variants_are_bounded(self):
+        row={'video':{'video_versions':[{'url':f'https://a.cdninstagram.com/{i}.mp4'} for i in range(10)]}}
+        with patch('core.video_from_cdn',side_effect=CDNVideoError('bad_format')) as download:
+            self.assertEqual(recover_video(row),(None,'bad_format'))
+            self.assertEqual(download.call_count,3)
+
+    def test_video_too_large_detected_before_read(self):
+        headers=Message()
+        headers['Content-Type']='video/mp4'
+        headers['Content-Length']=str(MAX_VIDEO+1)
+        with patch('core.build_opener') as opener:
+            r=opener.return_value.open.return_value.__enter__.return_value
+            r.headers=headers
+            with self.assertRaises(CDNVideoError) as err: video_from_cdn(ROW['videoUrl'])
+            self.assertEqual(err.exception.reason,'too_large')
+            r.read.assert_not_called()
+
+    def test_cdn_error_does_not_expose_provider_text(self):
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]),patch('core.video_from_cdn',side_effect=RuntimeError('sensitive URL and token')),patch('core.gemini_analyze',return_value=EMPTY):
+            result=analyze(URL,'',None,lambda *_:None)
+        self.assertEqual(result['outcome'],'incomplete')
+        self.assertEqual(result['media_status'],'unavailable')
+        self.assertNotIn('sensitive',str(result))
+
+    def test_quick_mode_blank_video_has_no_continuation(self):
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[dict(ROW,videoUrl='')]),patch('core.gemini_analyze',return_value=EMPTY):
+            result=analyze(URL,'',None,lambda *_:None,mode='quick')
+        self.assertFalse(result['can_continue'])
+        self.assertEqual(result['media_status'],'not_provided')
+
     def test_metadata_does_not_skip_sample_comments_never_sent(self):
         with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]) as scrape,patch('core.video_from_cdn',return_value=VIDEO),patch('core.extract_media',return_value=MEDIA) as extract,patch('core.shazam_scan',return_value=SCAN),patch('core.gemini_analyze',return_value=COMPLETE) as ai:
             result=analyze(URL,'',None,lambda *_:None)
@@ -200,6 +271,7 @@ class CoreTests(unittest.TestCase):
             result=analyze('','',VIDEO,lambda *_:None)
         self.assertEqual(ai.call_count,2)
         self.assertEqual(result['tracks'],[])
+        self.assertEqual(result['outcome'],'no_match')
         self.assertFalse(result['can_continue'])
     def test_ai_failure_allows_explicit_retry(self):
         with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]),patch('core.video_from_cdn',return_value=VIDEO),patch('core.extract_media',return_value=MEDIA),patch('core.shazam_scan',return_value=SCAN),patch('core.gemini_analyze',side_effect=RuntimeError('quota')):

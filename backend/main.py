@@ -4,6 +4,7 @@ import time
 import threading
 import asyncio
 import base64
+import logging
 from typing import Annotated
 from access import authorize, redeem, issue, credentials, provider_scope, OWNER
 from concurrent.futures import ThreadPoolExecutor
@@ -154,9 +155,13 @@ def _worker(id_, url=None, description="", video=None, state=None, mode="smart")
         else:
             result["sources"]["catalog"]="aucun titre à vérifier"
         result["gemini_usage"]=gemini_usage()
+        # Operational diagnosis only: no Reel URL, music titles, provider responses or secrets.
+        logging.getLogger("uvicorn.error").info(
+            "ReelFinder job=%s outcome=%s media=%s tracks=%d",
+            id_, result.get("outcome","unknown"), result.get("media_status","unknown"), len(tracks))
         with lock:
             job = jobs[id_]
-            job.update(status="done", stage="Analyse terminée", result=result, sources=result["sources"], created=time.time())
+            job.update(status="done", stage="Analyse incomplète" if result.get("outcome")=="incomplete" else "Analyse terminée", result=result, sources=result["sources"], created=time.time())
             if job.get("inspection"):
                 job["inspection_until"]=time.time()+RESUME_TTL
                 result["inspection_until"]=job["inspection_until"]

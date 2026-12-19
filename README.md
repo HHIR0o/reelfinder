@@ -34,6 +34,14 @@ Si Apify est utilisé, rester sur son offre gratuite sans facturation supplémen
 vérifier que la méthode de collecte est autorisée par Instagram, puis ajouter le token.
 Le backend limite chaque Actor à 0,15 USD et effectue une seule collecte des
 informations du Reel. Aucun commentaire n'est recherché ni envoyé à Gemini.
+Si la vidéo n'est pas récupérable, l'analyse est signalée comme incomplète
+(plutôt qu'un résultat vide trompeur). Au plus trois adresses vidéo explicites
+de la même réponse Apify sont vérifiées, sans nouvelle collecte ; un refus
+d'accès ou une limitation arrête les tentatives. Une vidéo MP4/MOV de 20 Mo
+maximum peut être importée sans lien Instagram pour éviter une autre collecte.
+Les journaux serveur ne contiennent que l'identifiant technique du job, son
+issue, le statut de récupération et le nombre de titres, sans liens ni titres.
+Les résultats incomplets dus à une récupération impossible ne sont pas mis en cache.
 Les crédits gratuits
 peuvent être épuisés, et les services tiers peuvent changer de conditions.
 Il vérifie le plan Apify Free et le plafond mensuel de 5 USD avant chaque appel,

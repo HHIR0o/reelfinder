@@ -1,5 +1,5 @@
-const CACHE = "reelfinder-v14";
-const FILES = ["./","./index.html","./style.css?v=14","./app.js?v=14","./share.js?v=14","./library.js?v=14","./budget.js?v=14","./vault.js?v=14","./config.js","./manifest.webmanifest?v=14","./icon-192.png","./icon-512.png"];
+const CACHE = "reelfinder-v15";
+const FILES = ["./","./index.html","./style.css?v=15","./app.js?v=15","./share.js?v=15","./library.js?v=15","./budget.js?v=15","./vault.js?v=15","./config.js","./manifest.webmanifest?v=15","./icon-192.png","./icon-512.png"];
 self.addEventListener("install", e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(FILES.map(url=>new Request(new URL(url,self.registration.scope),{cache:"reload"})))).then(()=>self.skipWaiting())));
 self.addEventListener("activate", e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith("reelfinder-")&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
 self.addEventListener("fetch", e=>{
@@ -7,7 +7,7 @@ self.addEventListener("fetch", e=>{
   const url=new URL(e.request.url);
   if(e.request.mode==="navigate"&&["shared_url","shared_text","shared_title"].some(k=>url.searchParams.has(k))){
     // The installed app handles share data locally; never cache the shared query.
-    e.respondWith(fetch(new URL("./index.html?v=14",self.registration.scope),{cache:"reload"}).then(async response=>{
+    e.respondWith(fetch(new URL("./index.html?v=15",self.registration.scope),{cache:"reload"}).then(async response=>{
       if(!response.ok)throw Error("Page indisponible");
       const cache=await caches.open(CACHE);
       await cache.put("./index.html",response.clone());

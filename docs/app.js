@@ -9,7 +9,8 @@ const MODES={quick:"Rapide",smart:"Intelligent",deep:"Approfondi"};
 const DEFAULT_BACKEND = window.REEL_CONFIG?.backend || "";
 let vaultSession=null, pendingAccess=null, unlockedOnce=false;
 const settings=()=>({backend:DEFAULT_BACKEND,code:vaultSession?.data.token||"",gemini:vaultSession?.data.gemini||"",apify:vaultSession?.data.apify||"",free:!!vaultSession?.data.free,role:vaultSession?.data.role||""});
-const SOURCE_NAMES = {metadata:"Audio Instagram",description:"Description",fingerprint:"ShazamIO",sample:"Images / parole",video:"Vidéo complète",catalog:"Catalogue musical"};
+const MEDIA_LABELS = {pending:"en attente",downloaded:"vidéo reçue",imported:"vidéo importée",not_provided:"aucun lien vidéo fourni par Apify",no_item:"publication non récupérée par Apify",collection_failed:"collecte Instagram indisponible",collection_disabled:"collecte Instagram désactivée",access_denied:"accès au fichier refusé ou limité",expired:"lien expiré ou introuvable",too_large:"vidéo supérieure à 20 Mo",bad_url:"adresse non prise en charge",bad_format:"fichier incomplet ou incompatible",unavailable:"téléchargement indisponible",not_requested:"non demandée"};
+const SOURCE_NAMES = {metadata:"Audio Instagram",description:"Description",download:"Récupération vidéo",fingerprint:"ShazamIO",sample:"Images / parole",video:"Vidéo complète",catalog:"Catalogue musical"};
 const SOURCE_LABELS = {description:"description",texte:"texte à l'écran",parole:"paroles du présentateur",audio:"son",commentaire:"ancienne source",metadata:"audio crédité sur Instagram",shazam:"empreinte ShazamIO",pochette:"pochette d’album"};
 const create = (tag, cls, value) => {const e=document.createElement(tag);if(cls)e.className=cls;if(value!==undefined)e.textContent=value;return e;};
 const keyOf = ReelLibrary.keyOf;
@@ -150,7 +151,7 @@ function trackEl(t, controls){
   return box;
 }
 function renderSources(container,sources){
-  container.replaceChildren();for(const [key,label] of Object.entries(SOURCE_NAMES)){const item=create("div","source");item.append(create("strong",null,label),create("span",null,sources?.[key]||"en attente"));container.append(item);}
+  container.replaceChildren();for(const [key,label] of Object.entries(SOURCE_NAMES)){if(key==="download"&&!sources?.download)continue;const item=create("div","source");item.append(create("strong",null,label),create("span",null,key==="download"?(MEDIA_LABELS[sources.download]||"indisponible"):sources?.[key]||"en attente"));container.append(item);}
 }
 function imageTime(seconds){
   const n=Math.max(0,Math.floor(Number(seconds)||0));
@@ -214,10 +215,12 @@ function renderResult(result, url, id=null){
   closePreview();
   const panel=$("result-panel");panel.replaceChildren();panel.hidden=false;
   currentResultId=id;
-  const header=create("div","result-head");header.append(create("h2",null,"Résultats"),create("span","badge",result.tracks.length+" morceau(x)"));panel.append(header);
+  const inaccessible=result.sources?.video==="non accessible";
+  const incomplete=result.outcome==="incomplete"||inaccessible;
+  const header=create("div","result-head");header.append(create("h2",null,incomplete?"Analyse incomplète":"Résultats"),create("span","badge",result.tracks.length+" morceau(x)"));panel.append(header);
   const sourceBox=create("div","source-grid");renderSources(sourceBox,result.sources);panel.append(sourceBox);
   for(const t of result.tracks)panel.append(trackEl(t,false));
-  if(!result.tracks.length)panel.append(create("div","empty","Aucun morceau identifié de manière fiable."));
+  if(!result.tracks.length)panel.append(create("div","empty",incomplete?"Identification incomplète : certaines sources n'ont pas pu être analysées.":"Aucun morceau identifié de manière fiable."));
   const albums=safeAlbums(result.albums);
   if(albums.length){
     panel.append(create("h3",null,"Pochettes repérées"),create("p","muted small","Indices d’albums, pas des morceaux confirmés."));
@@ -241,6 +244,11 @@ function renderResult(result, url, id=null){
     btn.type="button";btn.onclick=()=>continueResult(id,url,result,btn);panel.append(btn);
     panel.append(create("p","muted small","Étape restante : "+result.remaining.join(", ")+"."));
   }
+  if(inaccessible||(result.media_status&&["not_provided","no_item","collection_failed","access_denied","expired","too_large","bad_url","bad_format","unavailable"].includes(result.media_status))){
+    const upload=create("button","secondary continue-btn","Importer la vidéo pour l’analyser");upload.type="button";
+    upload.onclick=()=>{tab("analyse");$("manual").open=true;if($("analysis-mode").value==="quick")$("analysis-mode").value="smart";message($("form-message"),"Sélectionne la vidéo MP4/MOV (20 Mo maximum). Laisse le champ du lien vide pour éviter une nouvelle collecte Apify.");$("manual").scrollIntoView({behavior:"smooth",block:"center"});$("video").focus();};
+    panel.append(upload);
+  }
   if(url){const a=create("a","text-btn","Voir le Reel original ↗");a.href=url;a.target="_blank";a.rel="noopener noreferrer";panel.append(a);}
   panel.scrollIntoView({behavior:"smooth",block:"nearest"});
 }
@@ -250,7 +258,7 @@ function renderRecent(){
   $("history-toggle").textContent=showAllHistory?"Voir moins":"Tout voir →";
   for(const item of analyses.slice(0,showAllHistory?100:5)){
     const wrap=create("div","recent-swipe"), row=create("button","recent-item");row.type="button";row.title="Glisser à gauche pour supprimer";const body=create("div","body");
-    body.append(create("strong",null,item.result.tracks[0]?.title||"Analyse sans résultat"),create("small",null,new Date(item.date).toLocaleDateString("fr-BE")+" · "+item.result.tracks.length+" morceau(x)"));
+    body.append(create("strong",null,item.result.tracks[0]?.title||((item.result.outcome==="incomplete"||item.result.sources?.video==="non accessible")?"Analyse incomplète":"Analyse sans résultat")),create("small",null,new Date(item.date).toLocaleDateString("fr-BE")+" · "+item.result.tracks.length+" morceau(x)"));
     row.append(create("div","count",String(item.result.tracks.length)),body,create("span","arrow","↗"));
     let start=null,dx=0,didSwipe=false;
     row.onpointerdown=e=>{if(e.pointerType==="mouse"&&e.button!==0)return;start={x:e.clientX,y:e.clientY};dx=0;didSwipe=false;try{row.setPointerCapture(e.pointerId);}catch{}};
@@ -461,7 +469,7 @@ $("clear-cache").onclick=async()=>{analysisCache=[];await persist();renderCredit
 $("paste").onclick=async()=>{try{$("reel-url").value=(await navigator.clipboard.readText()).trim();}catch{message($("form-message"),"Appuie longuement sur le champ pour coller.");$("reel-url").focus();}};
 function setBusy(on){busy=on;$("analyse-button").firstElementChild.textContent=on?"Ajouter à la file d'attente":"Analyser le Reel";$("progress").hidden=!on;renderQueue();}
 function cacheResult(r,url,original,mode,id){
-  if(!url||!r.tracks?.length||r.quota_pause)return;
+  if(!url||!r.tracks?.length||r.quota_pause||r.outcome==="incomplete"||r.sources?.video==="non accessible")return;
   const copy={...r,can_continue:false,remaining:[],continue_until:null,inspection_until:null};
   const urls=[...new Set([url,original].filter(Boolean))];
   analysisCache=analysisCache.filter(c=>!(c.mode===mode&&c.urls?.some(u=>urls.includes(u))));
@@ -469,7 +477,7 @@ function cacheResult(r,url,original,mode,id){
 }
 function cachedFor(item){
   if(item.force||item.video||item.description||!item.url)return null;
-  return analysisCache.find(c=>c.mode===item.mode&&c.urls?.includes(item.url)&&Date.now()-Date.parse(c.date)<30*86400000);
+  return analysisCache.find(c=>c.mode===item.mode&&c.result?.outcome!=="incomplete"&&c.result?.sources?.video!=="non accessible"&&c.urls?.includes(item.url)&&Date.now()-Date.parse(c.date)<30*86400000);
 }
 async function restoreCache(item,cached){
   const r={...cached.result,tracks:cached.result.tracks.map(safeTrack).filter(Boolean),from_cache:true};
