@@ -6,7 +6,7 @@ import re
 import threading
 import time
 import unicodedata
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit, parse_qs
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
@@ -36,6 +36,22 @@ def spotify_track_url(value):
     if SPOTIFY_ID.fullmatch(value):
         return "https://open.spotify.com/track/" + value
     return ""
+
+
+def apple_embed_url(track):
+    """Use only the exact song's official Apple Music player, not audio files."""
+    try:
+        u = urlsplit(track.get("trackViewUrl", ""))
+        track_id = str(track.get("trackId", ""))
+        if u.scheme != "https" or u.netloc != "music.apple.com" or not track_id.isdecimal():
+            return ""
+        if not re.fullmatch(r"/[a-z]{2}/album/(?:[^/?#]+/)?[0-9]+", u.path):
+            return ""
+        if parse_qs(u.query).get("i") != [track_id]:
+            return ""
+        return "https://embed.music.apple.com" + u.path + "?i=" + track_id
+    except (TypeError, ValueError):
+        return ""
 
 
 def get_json(url):
@@ -163,6 +179,9 @@ def catalog_lookup(title, artist, album_hint=""):
                 match=next((x for x in data.get("results",[]) if x.get("kind")=="song" and fold(x.get("trackName"))==fold(title) and fold(x.get("artistName"))==fold(artist)),None)
                 if match:
                     out["catalog_status"]="verified"
+                    player=apple_embed_url(match)
+                    if player:
+                        out["apple_embed_url"]=player
                     if not out["genres"] and isinstance(match.get("primaryGenreName"),str):
                         out["genres"]=[match["primaryGenreName"][:60]]
                     out["catalog_source"]="Apple Music" if not out.get("mbid") else "MusicBrainz"

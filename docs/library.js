@@ -4,6 +4,22 @@
     const m=String(value||"").match(/^https:\/\/open\.spotify\.com\/(?:intl-[a-z]{2}\/)?track\/([a-zA-Z0-9]{22})(?:[?#].*)?$/);
     return m?"https://open.spotify.com/track/"+m[1]:"";
   }
+  function spotifySearch(t){
+    return "https://open.spotify.com/search/"+encodeURIComponent([t.title,t.artist].filter(Boolean).join(" ").trim());
+  }
+  function appleEmbed(value){
+    try {
+      const u=new URL(String(value||""));
+      if(u.origin!=="https://embed.music.apple.com"||u.username||u.password||!/^\/[a-z]{2}\/album\/(?:[^/?#]+\/)?\d+$/.test(u.pathname)||!/^\d+$/.test(u.searchParams.get("i")||""))return "";
+      return u.origin+u.pathname+"?i="+u.searchParams.get("i");
+    }catch{return "";}
+  }
+  function preview(t){
+    const direct=directSpotify(t.spotify_url);
+    if(direct)return {url:direct.replace("/track/","/embed/track/")+"?theme=0",provider:"Spotify",height:152};
+    const apple=appleEmbed(t.apple_embed_url);
+    return apple?{url:apple,provider:"Apple Music",height:175}:null;
+  }
   const keyOf=t=>normalize(t.title)+"|"+normalize(t.artist);
   function sameTrack(a,b){
     const url=directSpotify(a.spotify_url), other=directSpotify(b.spotify_url);
@@ -29,7 +45,8 @@
       added:!!(a.added||b.added),favorite:!!(a.favorite||b.favorite),
       confidence:proof.confidence,evidence:proof.evidence,
       discovered:[a.discovered,b.discovered].filter(Boolean).sort()[0],
-      spotify_url:directSpotify(better.spotify_url)||directSpotify(other.spotify_url)};
+      spotify_url:directSpotify(better.spotify_url)||directSpotify(other.spotify_url),
+      apple_embed_url:appleEmbed(better.apple_embed_url)||appleEmbed(other.apple_embed_url)};
   }
   function duplicateGroups(list){
     const groups=[];
@@ -56,6 +73,6 @@
       (!artist||normalize(t.artist)===artist)&&
       (!genre||(genre==="unknown"?!(t.genres||[]).length:(t.genres||[]).some(g=>normalize(g)===genre))));
   }
-  const api={normalize,directSpotify,keyOf,sameTrack,mergeEntries,duplicateGroups,mergeDuplicates,possibleDuplicates,filterTracks};
+  const api={normalize,directSpotify,spotifySearch,appleEmbed,preview,keyOf,sameTrack,mergeEntries,duplicateGroups,mergeDuplicates,possibleDuplicates,filterTracks};
   if(typeof module!=="undefined"&&module.exports)module.exports=api;else root.ReelLibrary=api;
 })(typeof self!=="undefined"?self:globalThis);

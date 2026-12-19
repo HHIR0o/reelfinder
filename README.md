@@ -1,7 +1,7 @@
 # ReelFinder
 
 Une PWA personnelle pour identifier les morceaux présentés dans des Reels Instagram
-et ouvrir une recherche Spotify, sans compte Spotify ni base distante.
+et ouvrir une fiche Spotify précise ou une recherche de secours, sans compte Spotify ni base distante.
 
 ## 1. GitHub Pages
 
@@ -62,11 +62,10 @@ avoir exporté la bibliothèque. Tester le traitement hors réseau : `node tests
 
 ## 4. Tests de fonctionnement
 
-Le bouton « Essayer un exemple » montre des résultats fictifs, sans requête réseau ni sauvegarde.
 Pour un essai réel, utiliser un Reel public dont on connaît déjà les titres :
 1. coller le Reel ; vérifier le statut du crédit Instagram, ShazamIO, images et vidéo complète ;
 2. si l'accès échoue, importer le MP4/MOV (20 Mo maximum) et coller la description si nécessaire ;
-3. cliquer Spotify et vérifier les titres ; les liens sont des recherches et ne garantissent pas la fiche exacte.
+3. cliquer sur Spotify : « direct » ouvre la fiche exacte, « recherche » ouvre la recherche de secours.
 4. contrôler la bibliothèque, le marquage et l'export.
 
 ReelFinder 1.7.0 : récupération du crédit audio et de la description Instagram, puis
@@ -108,12 +107,24 @@ Une attribution d'artiste contradictoire entre deux analyses visuelles reste à 
 - File d'attente et cache de 100 analyses utiles (30 jours) sur l'appareil ;
   les liens sont traités un par un quand l'application est ouverte. Une erreur
   met la file en pause. Le cache est indépendant de l'historique et peut être vidé.
-- Historique effaçable par swipe gauche ou bouton, avec annulation ; favoris,
+- Historique effaçable par swipe gauche (ou touche Suppr au clavier), avec annulation ; favoris,
   filtres d'artiste/style, vérification de la bibliothèque par lots de six et
   fusion prudente des doublons avec conservation des favoris et origines.
 - Le compteur Gemini représente les requêtes et tokens rapportés à ReelFinder
   dans les dernières 24 heures du processus Render, pas le quota global officiel.
   Le solde Apify est relevé au moment de la vérification des réglages.
+
+### Nouveautés 1.7.1
+
+- Suppression de l'exemple fictif et du bouton de suppression visible ; le swipe
+  vers la gauche conserve l'annulation.
+- Lien Spotify direct en vert ; recherche Spotify de secours en contour neutre.
+- Lecteur officiel Spotify pour les liens exacts, ou lecteur intégré Apple Music
+  si un titre/artiste exact correspond dans iTunes Search et qu'aucun lien
+  Spotify direct n'est disponible. Chargement uniquement sur « Écouter »,
+  un seul lecteur à la fois, sans clé supplémentaire ni téléchargement de musique.
+  La disponibilité et la durée de lecture dépendent du fournisseur et de la
+  session du navigateur. Les titres non identifiés précisément n'ont pas d'extrait.
 L'échantillonnage local couvre au maximum 180 secondes et les extraits brefs peuvent être manqués.
 La vidéo complète n'est analysée que si les indices sont insuffisants, ou à la demande
 via Continuer à analyser. La reprise utilise les informations précédentes sans nouvelle

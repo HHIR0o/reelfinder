@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"backend"))
-from catalog import (CACHE,catalog_lookup,spotify_track_url,musicbrainz_candidates,lb_mapping,
+from catalog import (CACHE,catalog_lookup,spotify_track_url,apple_embed_url,musicbrainz_candidates,lb_mapping,
                      enrich_tracks)
 from media import adaptive_windows, clip_windows, recognized_spotify, audio_transitions
 import io
@@ -53,6 +53,18 @@ class CatalogTests(unittest.TestCase):
             result=catalog_lookup("Ambiguous","")
             self.assertEqual(result["catalog_status"],"unknown_artist")
             req.assert_not_called()
+
+    def test_exact_apple_music_player(self):
+        track={"trackId":456,"trackViewUrl":"https://music.apple.com/be/album/song/123?i=456&uo=4"}
+        self.assertEqual(apple_embed_url(track),"https://embed.music.apple.com/be/album/song/123?i=456")
+        self.assertEqual(apple_embed_url({**track,"trackId":999}),"")
+        self.assertEqual(apple_embed_url({**track,"trackViewUrl":"https://evil.test/be/album/song/123?i=456"}),"")
+        match={**track,"kind":"song","trackName":"Exact song","artistName":"Real Artist","primaryGenreName":"Rock"}
+        with patch("catalog.get_json",side_effect=[{"recordings":[]},{"results":[match]}]):
+            result=catalog_lookup("Exact song","Real Artist")
+            self.assertEqual(result["catalog_status"],"verified")
+            self.assertEqual(result["apple_embed_url"],"https://embed.music.apple.com/be/album/song/123?i=456")
+            self.assertEqual(result["spotify_url"],"")
 
     def test_shazam_provider_direct_link(self):
         response={"matches":[{"id":"fingerprint"}],"track":{"title":"Song","subtitle":"Artist","hub":{"providers":[{"type":"SPOTIFY","actions":[{"uri":"spotify:track:"+ID}]}]}}}
