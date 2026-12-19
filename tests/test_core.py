@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 from core import (reel_url, normalize_results, analyze, continue_analysis, video_from_cdn,
-                  apify_free_status, instagram_audio, grounded_tracks, actor_run, shazam_tracks)
+                  apify_free_status, instagram_audio, grounded_tracks, grounded_albums, actor_run, shazam_tracks)
 from media import clip_windows, audio_clips, recognized_track, extract_media
 
 URL = 'https://www.instagram.com/reel/abc/'
@@ -63,6 +63,40 @@ class CoreTests(unittest.TestCase):
         raw=match('Nude','Radiohead','description')
         self.assertEqual(grounded_tracks(raw,{'description':'My favourite song'}),[])
         self.assertEqual(len(grounded_tracks(raw,{'description_fournie':'Nude - Radiohead'})),1)
+    def test_title_only_retained(self):
+        raw=match('Jigsaw Falling Into Place','','texte')
+        tracks=grounded_tracks(raw,{},frames=True)
+        self.assertEqual([(t['title'],t['artist']) for t in tracks],[('Jigsaw Falling Into Place','')])
+        self.assertEqual(tracks[0]['confidence'],'probable')
+    def test_unsupported_artist_removed(self):
+        raw=match("Don't Speak",'Unverified artist','texte')
+        raw['tracks'][0]['evidence']="00:05 title Don't Speak"
+        tracks=grounded_tracks(raw,{},frames=True)
+        self.assertEqual(tracks[0]['artist'],'')
+    def test_cover_is_distinct_from_song(self):
+        cover={'title':'In Rainbows','artist':'Radiohead','confidence':'probable',
+               'evidence':'00:03 distinctive multicoloured In Rainbows - Radiohead artwork'}
+        raw=match('In Rainbows','Radiohead','pochette')
+        raw['albums']=[cover]
+        self.assertEqual(grounded_tracks(raw,{},frames=True),[])
+        self.assertEqual(len(grounded_albums(raw,True)),1)
+        self.assertEqual(grounded_albums(raw,False),[])
+    def test_cover_can_support_artist_of_named_song(self):
+        raw=match('Jigsaw Falling Into Place','Radiohead','texte')
+        raw['tracks'][0].update(sources=['texte','pochette'],evidence='00:03 Jigsaw Falling Into Place shown beside In Rainbows cover by Radiohead')
+        raw['albums']=[{'title':'In Rainbows','artist':'Radiohead','confidence':'probable','evidence':'00:03 In Rainbows - Radiohead, multicoloured artwork'}]
+        tracks=grounded_tracks(raw,{},frames=True)
+        self.assertEqual(tracks[0]['artist'],'Radiohead')
+        self.assertIn('pochette',tracks[0]['sources'])
+        self.assertEqual(tracks[0]['confidence'],'probable')
+    def test_multiple_title_only_results_survive(self):
+        raw={'coverage':'complete','tracks':[match(t,'','texte')['tracks'][0] for t in ['Jigsaw Falling Into Place',"Don't Speak",'We Major']], 'albums':[]}
+        row=dict(ROW,caption='',musicInfo={})
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[row]),patch('core.embedded_caption',return_value=''),patch('core.video_from_cdn',return_value=VIDEO),patch('core.extract_media',return_value=MEDIA),patch('core.shazam_scan',return_value={'matches':[],'attempted':1,'total':1,'partial':False,'failed':False}),patch('core.gemini_analyze',return_value=raw) as ai:
+            result=analyze(URL,'',None,lambda *_:None)
+        self.assertEqual({t['title'] for t in result['tracks']},{'Jigsaw Falling Into Place',"Don't Speak",'We Major'})
+        self.assertFalse(result['can_continue'])
+        self.assertEqual(ai.call_count,2)
     def test_only_real_recognition(self):
         self.assertIsNone(recognized_track({'matches':[],'track':{'title':'Wrong','subtitle':'Artist'}}))
         self.assertEqual(recognized_track({'matches':[{'id':'1'}],'track':{'title':'Nude','subtitle':'Radiohead'}}),('Nude','Radiohead'))

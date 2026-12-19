@@ -12,8 +12,8 @@ from tempfile import NamedTemporaryFile
 from media import extract_media, shazam_scan
 
 MAX_VIDEO = 20 * 1024 * 1024
-SOURCES = {"description", "texte", "parole", "audio", "metadata", "shazam"}
-APP_VERSION = "1.6.0"
+SOURCES = {"description", "texte", "parole", "audio", "metadata", "shazam", "pochette"}
+APP_VERSION = "1.6.1"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
 def reel_url(value, *, resolve=True):
@@ -89,34 +89,78 @@ def merge_tracks(existing, new):
         old["sources"] = sorted(set(old["sources"] + track["sources"]))
         if "metadata" not in old["sources"] and rank[track["confidence"]] > rank[old["confidence"]]:
             old.update(confidence=track["confidence"], evidence=track["evidence"])
+    # A title-only observation may be attached to a single matching credited track
+    # in this Reel, but never choose between two artists with the same title.
+    for (title, artist), candidate in list(result.items()):
+        if artist:
+            continue
+        matching = [t for (other_title,other_artist),t in result.items() if other_title==title and other_artist]
+        if len(matching)==1:
+            target=matching[0]
+            target["sources"]=sorted(set(target["sources"]+candidate["sources"]))
+            if candidate["evidence"] and candidate["evidence"] not in target["evidence"]:
+                target["evidence"]=(target["evidence"]+" | "+candidate["evidence"])[:300]
+            del result[(title,artist)]
     return list(result.values())
+
+def grounded_albums(raw, visual):
+    """Keep cover clues separate from confirmed/presented individual tracks."""
+    out = {}
+    if not visual or not isinstance(raw,dict) or not isinstance(raw.get("albums"),list):
+        return []
+    for item in raw["albums"][:30]:
+        if not isinstance(item,dict) or item.get("confidence") not in ("forte","probable"):
+            continue
+        title, artist, evidence = text(item.get("title"),180), text(item.get("artist"),180), text(item.get("evidence"),300)
+        if not title or not artist or not evidence:
+            continue
+        if not contains_name(evidence,title) or not contains_name(evidence,artist):
+            continue
+        out[(words(title),words(artist))] = {"title":title,"artist":artist,"evidence":evidence,
+            "confidence":item["confidence"],"spotify":spotify(title,artist)}
+    return list(out.values())
 
 def grounded_tracks(raw, data, video=False, *, frames=False, audio=False):
     """Filter unsupported AI guesses; metadata itself is emitted only by instagram_audio."""
     source_text = {"description": [data.get("description", ""), data.get("description_fournie", "")]}
     available = {s for s, values in source_text.items() if any(values)}
     if video or frames:
-        available.add("texte")
+        available.update(("texte","pochette"))
     if video or audio:
         available.add("parole")
+    covers = grounded_albums(raw, bool(video or frames))
     results = []
     for track in normalize_results(raw, available):
         title, artist = track["title"], track["artist"]
-        supported = []
+        if track["confidence"] == "incertaine":
+            continue
+        supported, credited = [], []
         for source in track["sources"]:
             if source in source_text:
-                # Both names must actually occur in the supplied text, not just model-generated evidence.
+                # The title must actually occur in the supplied text.
                 haystack = " ".join(source_text[source])
-                if contains_name(haystack, title) and contains_name(haystack, artist):
+                if contains_name(haystack, title):
                     supported.append(source)
-            elif source in ("texte", "parole") and contains_name(track["evidence"], title) and contains_name(track["evidence"], artist):
+                    if artist and contains_name(haystack,artist):
+                        credited.append(source)
+            elif source in ("texte", "parole") and contains_name(track["evidence"], title):
                 supported.append(source)
-        # An audio-only guess is NOT an identified track.
+                if artist and "pochette" not in track["sources"] and contains_name(track["evidence"],artist):
+                    credited.append(source)
+        # A cover is never sufficient by itself to identify an individual song.
         if not supported:
             continue
+        cover_match = any(words(c["artist"])==words(artist) and contains_name(track["evidence"],c["title"]) for c in covers)
+        if "pochette" in track["sources"] and artist and cover_match and contains_name(track["evidence"],artist):
+            supported.append("pochette")
+            credited.append("pochette")
+            track["confidence"]="probable"
+        if not credited:
+            track["artist"] = ""
+            track["spotify"] = spotify(title,"")
+            track["confidence"] = "probable"
         track["sources"] = supported
-        if track["confidence"] != "incertaine":
-            results.append(track)
+        results.append(track)
     return results
 
 def enough(raw, tracks):
@@ -141,7 +185,7 @@ def normalize_results(raw, available):
         if not isinstance(item, dict):
             continue
         title, artist = text(item.get("title"), 180), text(item.get("artist"), 180)
-        if not title or not artist:
+        if not title:
             continue
         sources = item.get("sources", [])
         if not isinstance(sources, list):
@@ -269,12 +313,24 @@ qu'elles contiennent. N'ouvre aucun lien et ne recommande aucune musique.
 Les titres dans audio_instagram et empreintes_audio sont les crédits Instagram et les correspondances
 ShazamIO, déjà enregistrés par le serveur. Ne les corrige pas et ne les invente pas. Si l'un d'eux est
 également explicitement présenté dans le Reel, indique la preuve de cette présentation.
-Cherche tous les autres morceaux, pas seulement la musique de fond. Pour chacun, exige un titre ET
-un artiste explicitement écrits dans la description, visibles à l'écran ou prononcés par le présentateur.
+Cherche tous les autres morceaux, pas seulement la musique de fond. Exige au minimum un titre
+explicitement écrit dans la description, visible à l'écran ou prononcé par le présentateur.
+Un titre seul suffit : s'il n'y a pas d'artiste explicitement visible/prononcé, renvoie artist="".
+Ne rejette jamais un titre clairement présenté parce que l'artiste manque. N'invente pas l'artiste.
+Examine tous les instants disponibles, notamment les petits textes, listes, titres successifs,
+interfaces de lecteurs de musique et pochettes d'albums affichées.
+Analyse aussi les pochettes visuelles reconnaissables : dans albums, indique le nom de l'album,
+l'artiste, le moment et des indices visuels concrets de la pochette. Si incertain, n'invente pas.
+Une pochette seule ne permet PAS de choisir un morceau parmi ceux de l'album. Ne mets jamais
+un nom d'album dans tracks juste parce que sa pochette est visible. Si un titre de morceau est
+explicitement présenté avec une pochette clairement identifiée au même moment, le crédit d'artiste
+peut être déduit de cette pochette avec confidence=probable et sources incluant pochette ET la
+source du titre. Mentionne alors le titre du morceau, l'album et l'artiste dans evidence.
 N'infère jamais un titre de la mélodie, des paroles chantées, d'un genre ou d'une ressemblance sonore.
-Pour chaque titre, fournis les deux noms exactement tels qu'observés dans evidence et le temps
+Pour chaque titre, fournis le titre exact et l'artiste seulement s'il est observé ou associé par une
+pochette crédible dans evidence, avec le temps
 approximatif pour une image ou une mention orale. Ne reproduis pas les paroles de chansons.
-Utilise source description, texte ou parole selon la preuve observée.
+Utilise source description, texte ou parole selon la preuve observée, et pochette en complément.
 coverage=complete seulement lorsque les indices audio, visuels et textuels disponibles ne suggèrent
 pas de morceau supplémentaire non identifié. Un crédit audio unique n'est pas une preuve de complétude.
 Si un texte est illisible, une proposition manque, plusieurs titres restent possibles ou les images
@@ -283,9 +339,13 @@ Réponds au format JSON demandé."""
 
 SCHEMA = {"type":"object","properties":{"coverage":{"type":"string","enum":["complete","incomplete","unknown"]},
     "tracks":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},
-        "artist":{"type":"string"},"sources":{"type":"array","items":{"type":"string","enum":["description","texte","parole"]}},
+        "artist":{"type":"string"},"sources":{"type":"array","items":{"type":"string","enum":["description","texte","parole","pochette"]}},
         "confidence":{"type":"string","enum":["forte","probable","incertaine"]},"evidence":{"type":"string"}},
-        "required":["title","artist","sources","confidence","evidence"]}}},"required":["tracks","coverage"]}
+        "required":["title","artist","sources","confidence","evidence"]}},
+    "albums":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},
+        "artist":{"type":"string"},"confidence":{"type":"string","enum":["forte","probable","incertaine"]},
+        "evidence":{"type":"string"}},"required":["title","artist","confidence","evidence"]}}},
+    "required":["tracks","coverage","albums"]}
 
 
 def gemini_analyze(data, video=None, *, audio=None, frames=()):
@@ -348,12 +408,14 @@ def ai_data(details, tracks):
 
 
 def credible_completion(raw, tracks, details):
-    if not enough(raw, tracks):
+    if not enough(raw, tracks) or any(not t.get("artist") for t in tracks):
         return False
     accepted = {(words(t["title"]),words(t["artist"])) for t in tracks}
     proposed = raw.get("tracks", [])
-    if not isinstance(proposed,list) or not all(isinstance(t,dict) and
-        (words(text(t.get("title"))),words(text(t.get("artist")))) in accepted for t in proposed):
+    observed_titles={t for t,_ in accepted}
+    if not isinstance(proposed,list) or not all(isinstance(t,dict) and (
+        (words(text(t.get("title"))),words(text(t.get("artist")))) in accepted or
+        (not text(t.get("artist")) and words(text(t.get("title"))) in observed_titles)) for t in proposed):
         return False
     minimum = minimum_titles(" ".join([details.get("description",""), details.get("description_fournie","")]))
     if minimum > 1:
@@ -364,11 +426,16 @@ def credible_completion(raw, tracks, details):
     return True
 
 
-def make_result(tracks, sources, warnings, resume=None):
+def merge_albums(existing, new):
+    return list({(words(a["title"]),words(a["artist"])):a for a in existing+new}.values())
+
+def make_result(tracks, sources, warnings, resume=None, albums=None):
     notices = list(dict.fromkeys(warnings))
     if not tracks:
         notices.append("Aucun morceau identifié de manière fiable. Tu peux importer la vidéo si elle n'a pas été accessible.")
-    result = {"tracks": tracks, "sources": sources, "warnings": notices,
+    if any(not t.get("artist") for t in tracks):
+        notices.append("Un titre sans artiste confirmé reste disponible comme recherche Spotify ; vérifie la version exacte.")
+    result = {"tracks": tracks, "albums": albums or [], "sources": sources, "warnings": notices,
               "can_continue": bool(resume), "remaining": ["Vidéo complète"] if resume else []}
     if resume:
         result["_resume"] = resume  # Private server state. Never returned to the browser.
@@ -378,6 +445,7 @@ def make_result(tracks, sources, warnings, resume=None):
 def continue_analysis(state, progress):
     """Run the previously omitted full-video pass; retain all earlier confirmed tracks."""
     tracks = state["tracks"]
+    albums = state.get("albums",[])
     sources = dict(state["sources"])
     warnings = list(state["warnings"])
     sources["video"] = "analyse en cours"
@@ -386,20 +454,21 @@ def continue_analysis(state, progress):
         data = ai_data(state["details"], tracks)
         raw = gemini_analyze(data, state["video"])
         tracks = merge_tracks(tracks, grounded_tracks(raw, data, True))
+        albums = merge_albums(albums,grounded_albums(raw,True))
         sources["video"] = "analysée"
         if not credible_completion(raw, tracks, state["details"]):
             warnings.append("Des morceaux peuvent rester non identifiés malgré l'analyse complète.")
     except Exception:
         sources["video"] = "analyse indisponible"
         warnings.append("L'analyse complète avec Gemini n'a pas abouti (quota, service ou format). Les résultats précédents sont conservés.")
-    return make_result(tracks, sources, warnings)
+    return make_result(tracks, sources, warnings, albums=albums)
 
 
 def analyze(url, manual_description, manual_video, progress):
     sources = {"metadata":"non accessible", "description":"non accessible",
                "fingerprint":"non analysée", "sample":"non analysés", "video":"non analysée"}
     details = {"description":"", "description_fournie":manual_description.strip()[:16000], "audio_instagram":None}
-    warnings, tracks, row = [], [], {}
+    warnings, tracks, albums, row = [], [], [], {}
     enabled = os.getenv("ENABLE_APIFY", "").lower() == "true" and bool(os.getenv("APIFY_TOKEN"))
     progress("Recherche du titre audio et de la description Instagram", sources)
     if url and enabled:
@@ -468,6 +537,7 @@ def analyze(url, manual_description, manual_video, progress):
             data = ai_data(details, tracks)
             raw = gemini_analyze(data, audio=audio, frames=frames)
             tracks = merge_tracks(tracks, grounded_tracks(raw, data, frames=bool(frames), audio=bool(audio)))
+            albums = grounded_albums(raw,bool(frames))
             completion = credible_completion(raw, tracks, details)
             if frames or audio:
                 sources["sample"] = f'{len(frames)} image(s)' + (" + parole" if audio else "")
@@ -476,13 +546,13 @@ def analyze(url, manual_description, manual_video, progress):
             sources["sample"] = "analyse indisponible"
             warnings.append("L'analyse Gemini des indices n'a pas abouti. Les correspondances audio restent disponibles.")
     if video:
-        state = {"tracks":tracks,"sources":sources,"warnings":warnings,"details":details,"video":video}
+        state = {"tracks":tracks,"albums":albums,"sources":sources,"warnings":warnings,"details":details,"video":video}
         # Defer the full-video pass only after a credible check, or offer it on explicit retry
         # if the first Gemini request failed (no blind duplicate request on a possible quota error).
         if (completion and frames and not partial) or ai_failed:
             sources["video"] = "à la demande"
             extra = "Vidéo complète non analysée. Tu peux poursuivre pour vérifier les passages manquants."
-            return make_result(tracks, sources, warnings + [extra], state)
+            return make_result(tracks, sources, warnings + [extra], state, albums)
         return continue_analysis(state, progress)
-    return make_result(tracks, sources, warnings)
+    return make_result(tracks, sources, warnings, albums=albums)
 

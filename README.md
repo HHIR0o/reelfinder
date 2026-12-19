@@ -69,12 +69,16 @@ Pour un essai réel, utiliser un Reel public dont on connaît déjà les titres 
 3. cliquer Spotify et vérifier les titres ; les liens sont des recherches et ne garantissent pas la fiche exacte.
 4. contrôler la bibliothèque, le marquage et l'export.
 
-ReelFinder 1.6.0 : récupération du crédit audio et de la description Instagram, puis
+ReelFinder 1.6.1 : récupération du crédit audio et de la description Instagram, puis
 extraction locale de l'audio et des images du Reel par FFmpeg. ShazamIO reconnaît les
 morceaux réellement joués dans au maximum 8 extraits de 12 secondes, sans tentative
 de contournement si le service refuse ou limite une requête. Gemini reçoit la piste
 audio et jusqu'à 30 images échantillonnées (une toutes les 2 secondes pour les Reels
-courts) dans une requête, pour repérer les titres explicitement affichés ou prononcés.
+courts) dans une requête, pour repérer les titres explicitement affichés ou prononcés
+et reconnaître les pochettes d'albums visibles. Un titre observé reste disponible
+même lorsque l'artiste est inconnu. Une pochette associée à un titre peut étayer
+une identification probable ; une pochette seule apparaît comme indice d'album,
+sans ajouter de morceau supposé à la bibliothèque.
 L'échantillonnage local couvre au maximum 180 secondes et les extraits brefs peuvent être manqués.
 La vidéo complète n'est analysée que si les indices sont insuffisants, ou à la demande
 via Continuer à analyser. La reprise utilise les informations précédentes sans nouvelle
