@@ -6,10 +6,10 @@
 <meta name="theme-color" content="#141613">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="description" content="Retrouve les musiques présentées dans tes Reels.">
-<link rel="manifest" href="./manifest.webmanifest?v=9">
+<link rel="manifest" href="./manifest.webmanifest?v=10">
 <link rel="apple-touch-icon" href="./icon-192.png">
 <link rel="icon" href="./icon-192.png">
-<link rel="stylesheet" href="./style.css?v=9">
+<link rel="stylesheet" href="./style.css?v=10">
 <title>ReelFinder</title>
 </head>
 <body>
@@ -40,6 +40,11 @@
             <textarea id="description" maxlength="16000" rows="4" placeholder="Colle la description ici."></textarea>
           </div>
         </details>
+        <div class="analysis-options">
+          <label for="analysis-mode">Mode d'analyse</label>
+          <select id="analysis-mode"><option value="quick">Rapide · titre Instagram et description</option><option value="smart" selected>Intelligent · recommandé</option><option value="deep">Approfondi · tous les modes</option></select>
+          <label class="inline-check"><input id="force-analysis" type="checkbox">Forcer une nouvelle analyse (ignorer le cache)</label>
+        </div>
         <button id="analyse-button" type="submit" class="primary"><span>Analyser le Reel</span><span aria-hidden="true">→</span></button>
         <p id="form-message" role="status" class="message" hidden></p>
         <div id="progress" class="progress" hidden aria-live="polite">
@@ -48,10 +53,15 @@
           <div id="live-sources" class="source-grid"></div>
         </div>
       </form>
+      <section id="queue-panel" class="panel queue-panel" hidden aria-live="polite">
+        <div class="section-head"><h2>File d'attente</h2><button id="queue-play" class="text-btn" type="button">Pause</button></div>
+        <div id="queue-list"></div>
+      </section>
       <section id="result-panel" class="results" hidden aria-live="polite"></section>
       <section class="recent-section">
-        <div class="section-head"><h2>Dernières analyses</h2><button class="text-btn" data-tab="library">Tout voir →</button></div>
+        <div class="section-head"><h2>Dernières analyses</h2><button class="text-btn" id="history-toggle">Tout voir →</button></div>
         <div id="recent" class="recent-list"></div>
+        <p id="history-undo" class="message" hidden></p>
       </section>
       <div class="sample-line"><span>Tu veux voir à quoi ça ressemble ?</span> <button id="demo" class="text-btn" type="button">Essayer un exemple</button></div>
     </section>
@@ -60,8 +70,12 @@
       <div class="filters">
         <input id="search" type="search" placeholder="Rechercher un morceau ou un artiste" aria-label="Rechercher">
         <div class="pills" role="group" aria-label="Filtrer">
-          <button class="pill active" data-filter="all">Tous</button><button class="pill" data-filter="new">À ajouter</button><button class="pill" data-filter="saved">Déjà ajoutés</button>
+          <button class="pill active" data-filter="all">Tous</button><button class="pill" data-filter="new">À ajouter</button><button class="pill" data-filter="saved">Déjà ajoutés</button><button class="pill" data-filter="favorites">Favoris</button>
         </div>
+        <div class="filter-selects"><select id="artist-filter" aria-label="Filtrer par artiste"><option value="">Tous les artistes</option></select><select id="genre-filter" aria-label="Filtrer par style musical"><option value="">Tous les styles</option></select></div>
+        <div class="library-tools"><button id="duplicates" class="secondary" type="button">Analyser les doublons</button><button id="verify-library" class="secondary" type="button">Vérifier les liens Spotify</button></div>
+        <div id="duplicate-result" class="panel" hidden></div>
+        <p id="library-status" class="message" role="status" hidden></p>
       </div>
       <div id="library-list"></div>
       <div class="backup"><button id="export" class="secondary">Exporter</button><button id="import" class="secondary">Importer</button><input id="import-file" hidden type="file" accept="application/json,.json"></div>
@@ -81,13 +95,16 @@
     <p class="muted small">Le code reste sur cet appareil. Tes clés Gemini et Apify restent exclusivement sur Render.</p>
     <button type="button" id="check-server" class="secondary">Tester la connexion</button>
     <p id="config-status" class="message" role="status" hidden></p>
+    <div class="credits-panel"><h3>Quotas gratuits</h3><div class="credit-row"><span>Apify · crédit restant</span><strong id="apify-credit">À actualiser</strong></div><div class="credit-row"><span>Gemini · requêtes / 24 h</span><strong id="gemini-requests">—</strong></div><div class="credit-row"><span>Gemini · tokens reçus / 24 h</span><strong id="gemini-tokens">—</strong></div><p id="credit-note" class="small muted">Le compteur Gemini est local au serveur depuis son dernier redémarrage, pas un solde officiel.</p><a class="text-btn" target="_blank" rel="noopener noreferrer" href="https://aistudio.google.com/usage">Voir les limites réelles dans AI Studio ↗</a></div>
+    <div class="credits-panel"><h3>Cache des Reels</h3><p class="small muted" id="cache-count">0 analyse en cache</p><button id="clear-cache" class="secondary" type="button">Vider le cache</button><p class="small muted">Ne supprime ni les analyses enregistrées ni les morceaux de ta bibliothèque.</p></div>
     <button class="primary" type="submit">Enregistrer <span>→</span></button>
     <div class="install-note"><strong>Installer l'application</strong><p>Android : menu du navigateur → Installer. iPhone : Safari → Partager → Sur l'écran d'accueil.</p><button id="install" type="button" class="secondary" hidden>Installer ReelFinder</button></div>
-    <p class="app-version" aria-label="Version de ReelFinder">Version 1.6.3</p>
+    <p class="app-version" aria-label="Version de ReelFinder">Version 1.7.0</p>
   </form>
 </dialog>
 <script src="./config.js"></script>
-<script src="./share.js?v=9"></script>
-<script src="./app.js?v=9" defer></script>
+<script src="./share.js?v=10"></script>
+<script src="./library.js?v=10"></script>
+<script src="./app.js?v=10" defer></script>
 </body>
 </html>

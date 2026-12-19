@@ -1,13 +1,15 @@
 "use strict";
 const $ = id => document.getElementById(id);
 let library = [], analyses = [], filter = "all", busy = false, installEvent;
+let queue=[], analysisCache=[], queuePaused=false, showAllHistory=false, undoTimer, currentResultId=null, lastCredits=null, catalogBusy=false;
+const MODES={quick:"Rapide",smart:"Intelligent",deep:"Approfondi"};
 const DEFAULT_BACKEND = window.REEL_CONFIG?.backend || "";
 const settings = () => ({ backend: localStorage.getItem("rf-backend") || DEFAULT_BACKEND, code: localStorage.getItem("rf-code") || "" });
-const SOURCE_NAMES = {metadata:"Audio Instagram",description:"Description",fingerprint:"ShazamIO",sample:"Images / parole",video:"Vidéo complète"};
+const SOURCE_NAMES = {metadata:"Audio Instagram",description:"Description",fingerprint:"ShazamIO",sample:"Images / parole",video:"Vidéo complète",catalog:"Catalogue musical"};
 const SOURCE_LABELS = {description:"description",texte:"texte à l'écran",parole:"paroles du présentateur",audio:"son",commentaire:"ancienne source",metadata:"audio crédité sur Instagram",shazam:"empreinte ShazamIO",pochette:"pochette d’album"};
 const create = (tag, cls, value) => {const e=document.createElement(tag);if(cls)e.className=cls;if(value!==undefined)e.textContent=value;return e;};
-const keyOf = t => (t.title+"|"+t.artist).normalize("NFKC").toLowerCase().replace(/\s+/g," ").trim();
-const spotify = t => "https://open.spotify.com/search/"+encodeURIComponent((t.title+" "+(t.artist||"")).trim());
+const keyOf = ReelLibrary.keyOf;
+const spotify = t => ReelLibrary.directSpotify(t.spotify_url);
 const sleep = n => new Promise(resolve=>setTimeout(resolve,n));
 function message(el, value, error=false){el.hidden=!value;el.textContent=value||"";el.classList.toggle("error",error);}
 function normalizeUrl(value){
@@ -36,11 +38,11 @@ let db;
 async function load(){
   db=await openDb();
   const item=await new Promise((res,rej)=>{const r=db.transaction("data").objectStore("data").get("state");r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);});
-  if(item){library=item.library||[];analyses=item.analyses||[];}
+  if(item){library=(item.library||[]).map(safeTrack).filter(Boolean);analyses=item.analyses||[];queue=Array.isArray(item.queue)?item.queue:[];analysisCache=Array.isArray(item.analysisCache)?item.analysisCache:[];queuePaused=!!item.queuePaused;lastCredits=item.lastCredits||null;}
 }
 async function persist(){
   if(!db)throw Error("Le stockage local est indisponible.");
-  await new Promise((res,rej)=>{const tx=db.transaction("data","readwrite");tx.objectStore("data").put({library,analyses},"state");tx.oncomplete=res;tx.onerror=()=>rej(tx.error);tx.onabort=()=>rej(tx.error);});
+  await new Promise((res,rej)=>{const tx=db.transaction("data","readwrite");tx.objectStore("data").put({library,analyses,queue,analysisCache,queuePaused,lastCredits},"state");tx.oncomplete=res;tx.onerror=()=>rej(tx.error);tx.onabort=()=>rej(tx.error);});
 }
 function tab(name){
   $("analyse-view").hidden=name!=="analyse";$("library-view").hidden=name!=="library";
@@ -54,7 +56,13 @@ function safeTrack(t){
   return {title:t.title.trim().slice(0,180),artist:typeof t.artist==="string"?t.artist.trim().slice(0,180):"",
     sources:Array.isArray(t.sources)?t.sources.filter(s=>Object.hasOwn(SOURCE_LABELS,s)):[],
     confidence:["forte","probable","incertaine"].includes(t.confidence)?t.confidence:"incertaine",
-    evidence:typeof t.evidence==="string"?t.evidence.slice(0,300):"",added:Boolean(t.added),
+    evidence:typeof t.evidence==="string"?t.evidence.slice(0,300):"",added:Boolean(t.added),favorite:Boolean(t.favorite),
+    spotify_url:ReelLibrary.directSpotify(t.spotify_url),mbid:typeof t.mbid==="string"&&/^[0-9a-f-]{36}$/i.test(t.mbid)?t.mbid:"",
+    catalog_status:["verified","unmatched","unavailable","unknown_artist","pending"].includes(t.catalog_status)?t.catalog_status:"pending",
+    catalog_source:typeof t.catalog_source==="string"?t.catalog_source.slice(0,40):"",spotify_source:typeof t.spotify_source==="string"?t.spotify_source.slice(0,40):"",
+    catalog_checked:Math.max(0,Number(t.catalog_checked)||0),
+    genres:Array.isArray(t.genres)?[...new Set(t.genres.filter(g=>typeof g==="string"&&g.trim()).map(g=>g.trim().slice(0,60)))].slice(0,10):[],
+    agreement:Math.max(0,Math.min(5,Number(t.agreement)||0)),source_conflict:!!t.source_conflict,
     origins:Array.isArray(t.origins)?t.origins.flatMap(o=>{try{return [normalizeUrl(o)].filter(Boolean);}catch{return [];}}).slice(0,30):[],
     discovered:typeof t.discovered==="string"&&!Number.isNaN(Date.parse(t.discovered))?t.discovered:new Date().toISOString()};
 }
@@ -66,7 +74,7 @@ function safeAlbums(a){return Array.isArray(a)?a.map(safeAlbum).filter(Boolean):
 function mergeTrack(raw,url){
   const t=safeTrack(raw);if(!t)return;
   if(url&&!t.origins.includes(url))t.origins.push(url);
-  let old=library.find(x=>keyOf(x)===keyOf(t));
+  let old=library.find(x=>ReelLibrary.sameTrack(x,t));
   const sameTitle=library.filter(x=>keyOf({title:x.title,artist:""})===keyOf({title:t.title,artist:""})&&url&&x.origins.includes(url));
   if(!old&&t.artist&&sameTitle.length===1&&!sameTitle[0].artist){old=sameTitle[0];old.artist=t.artist;old.confidence=t.confidence;old.evidence=t.evidence;}
   if(!old&&!t.artist&&sameTitle.length===1&&sameTitle[0].artist){
@@ -74,7 +82,7 @@ function mergeTrack(raw,url){
       if(sameTitle[0].origins.length===1){old=sameTitle[0];old.artist="";old.confidence=t.confidence;old.evidence=t.evidence;}
     }else old=sameTitle[0];
   }
-  if(old){old.origins=[...new Set([...old.origins,...t.origins])];old.sources=[...new Set([...old.sources,...t.sources])];old.added=old.added||t.added;}
+  if(old){Object.assign(old,ReelLibrary.mergeEntries(old,t));}
   else library.unshift(t);
 }
 function trackEl(t, controls){
@@ -83,14 +91,31 @@ function trackEl(t, controls){
   const heard=t.sources.some(s=>["shazam","metadata","audio"].includes(s)), presented=t.sources.some(s=>["texte","description","parole"].includes(s));
   if(heard||presented)left.append(create("div","track-role",heard&&presented?"Audio et morceau présenté":heard?"Audio du Reel":"Morceau présenté"));
   box.append(left);
-  const a=create("a","spotify","Spotify ↗");a.href=spotify(t);a.target="_blank";a.rel="noopener noreferrer";a.setAttribute("aria-label","Rechercher "+t.title+" sur Spotify");box.append(a);
+  const direct=spotify(t);
+  if(direct){const a=create("a","spotify","Spotify ↗");a.href=direct;a.target="_blank";a.rel="noopener noreferrer";a.setAttribute("aria-label","Ouvrir "+t.title+" sur Spotify");box.append(a);}
+  else box.append(create("span","spotify unresolved","Lien introuvable"));
+  const flags=create("div","track-flags");
+  if(t.catalog_status==="verified")flags.append(create("span","mini-tag verified","Catalogue vérifié"));
+  else if(t.catalog_status==="unmatched")flags.append(create("span","mini-tag","Non trouvé au catalogue"));
+  else if(t.catalog_status==="unknown_artist")flags.append(create("span","mini-tag","Artiste à vérifier"));
+  else if(t.catalog_status==="unavailable")flags.append(create("span","mini-tag","Catalogue indisponible"));
+  if(t.agreement>1)flags.append(create("span","mini-tag",t.agreement+" sources concordantes"));
+  if(t.source_conflict)flags.append(create("span","mini-tag warning","Sources contradictoires"));
+  if(t.genres?.length)flags.append(create("span","mini-tag",t.genres.join(" · ")));
+  if(flags.childElementCount)left.append(flags);
   const meta=create("div","track-meta"), details=create("details"), summary=create("summary",null,(t.confidence==="incertaine"?"À vérifier":"Confiance "+t.confidence)+" · "+(t.sources.map(s=>SOURCE_LABELS[s]).join(", ")||"source inconnue"));
   details.append(summary,create("p",null,t.evidence||"Lien de recherche Spotify, non vérifié dans le catalogue."));meta.append(details);box.append(meta);
-  if(controls){
-    const actions=create("div","track-actions"), marked=create("button",t.added?"marked":"",t.added?"✓ Déjà ajouté":"Marquer comme ajouté");marked.type="button";marked.onclick=async()=>{t.added=!t.added;await persist();renderLibrary();};actions.append(marked);
-    if(t.origins[0]){const link=create("a",null,"Reel d’origine ↗");link.href=t.origins[0];link.target="_blank";link.rel="noopener noreferrer";actions.append(link);}
-    const del=create("button",null,"Supprimer");del.type="button";del.onclick=async()=>{if(confirm("Supprimer ce morceau de ta bibliothèque ?")){library=library.filter(x=>keyOf(x)!==keyOf(t));await persist();renderLibrary();}};actions.append(del);box.append(actions);
+  const actions=create("div","track-actions");
+  const saved=controls?t:library.find(x=>ReelLibrary.sameTrack(x,t));
+  if(saved){
+    const fav=create("button",saved.favorite?"marked":"",saved.favorite?"★ Favori":"☆ Favori");fav.type="button";fav.setAttribute("aria-pressed",String(saved.favorite));fav.onclick=async()=>{saved.favorite=!saved.favorite;fav.textContent=saved.favorite?"★ Favori":"☆ Favori";fav.classList.toggle("marked",saved.favorite);fav.setAttribute("aria-pressed",String(saved.favorite));await persist();if(controls)renderLibrary();};actions.append(fav);
   }
+  if(controls){
+    const marked=create("button",t.added?"marked":"",t.added?"✓ Déjà ajouté":"Marquer comme ajouté");marked.type="button";marked.onclick=async()=>{t.added=!t.added;await persist();renderLibrary();};actions.append(marked);
+    if(t.origins[0]){const link=create("a",null,"Reel d’origine ↗");link.href=t.origins[0];link.target="_blank";link.rel="noopener noreferrer";actions.append(link);}
+    const del=create("button",null,"Supprimer");del.type="button";del.onclick=async()=>{if(confirm("Supprimer ce morceau de ta bibliothèque ?")){library=library.filter(x=>x!==t);await persist();renderLibrary();}};actions.append(del);
+  }
+  if(actions.childElementCount)box.append(actions);
   return box;
 }
 function renderSources(container,sources){
@@ -156,6 +181,7 @@ function showInspection(id,container,btn){
 }
 function renderResult(result, url, demo=false, id=null){
   const panel=$("result-panel");panel.replaceChildren();panel.hidden=false;
+  currentResultId=id;
   const header=create("div","result-head");header.append(create("h2",null,"Résultats"),create("span","badge"+(demo?" warning":""),demo?"Exemple fictif":result.tracks.length+" morceau(x)"));panel.append(header);
   const sourceBox=create("div","source-grid");renderSources(sourceBox,result.sources);panel.append(sourceBox);
   for(const t of result.tracks)panel.append(trackEl(t,false));
@@ -166,11 +192,11 @@ function renderResult(result, url, demo=false, id=null){
     for(const a of albums){
       const box=create("article","track"),left=create("div");
       left.append(create("div","song",a.title),create("div","artist",a.artist),create("div","track-role","Album · pochette"));
-      const link=create("a","spotify","Spotify ↗");link.href=spotify(a);link.target="_blank";link.rel="noopener noreferrer";link.setAttribute("aria-label","Rechercher l’album "+a.title+" sur Spotify");
-      box.append(left,link);panel.append(box);
+      box.append(left);panel.append(box);
     }
   }
   for(const warning of result.warnings||[])panel.append(create("p","message",warning));
+  if(result.from_cache)panel.append(create("p","small muted","Résultat restauré depuis le cache · aucune nouvelle requête."));
   if(!demo&&id&&Number(result.inspection_until)*1000>Date.now()){
     const inspection=create("details","inspection"),summary=create("summary",null,"Voir les images analysées par Gemini"),body=create("div","inspection-body");
     const load=create("button","secondary","Afficher les images");load.type="button";const content=create("div");
@@ -190,23 +216,82 @@ function renderResult(result, url, demo=false, id=null){
 function renderRecent(){
   const container=$("recent");container.replaceChildren();
   if(!analyses.length){container.append(create("div","empty","Tes prochains Reels analysés apparaîtront ici."));return;}
-  for(const item of analyses.slice(0,5)){
-    const row=create("button","recent-item");row.type="button";const body=create("div","body");
+  $("history-toggle").textContent=showAllHistory?"Voir moins":"Tout voir →";
+  for(const item of analyses.slice(0,showAllHistory?100:5)){
+    const wrap=create("div","recent-swipe"), row=create("button","recent-item");row.type="button";const body=create("div","body");
     body.append(create("strong",null,item.result.tracks[0]?.title||"Analyse sans résultat"),create("small",null,new Date(item.date).toLocaleDateString("fr-BE")+" · "+item.result.tracks.length+" morceau(x)"));
     row.append(create("div","count",String(item.result.tracks.length)),body,create("span","arrow","↗"));
-    row.onclick=()=>{tab("analyse");renderResult(item.result,item.url,false,item.id);};container.append(row);
+    let start=null,dx=0,didSwipe=false;
+    row.onpointerdown=e=>{if(e.pointerType==="mouse"&&e.button!==0)return;start={x:e.clientX,y:e.clientY};dx=0;didSwipe=false;try{row.setPointerCapture(e.pointerId);}catch{}};
+    row.onpointermove=e=>{if(!start)return;const x=e.clientX-start.x,y=e.clientY-start.y;if(Math.abs(y)>Math.abs(x)&&Math.abs(y)>10){start=null;row.style.transform="";return;}if(x<0&&Math.abs(x)>8){dx=x;didSwipe=true;row.style.transform="translateX("+Math.max(-110,x)+"px)";}};
+    row.onpointerup=()=>{if(start&&dx<-75){didSwipe=true;deleteAnalysis(item);}start=null;row.style.transform="";};
+    row.onpointercancel=()=>{start=null;row.style.transform="";};
+    row.onclick=()=>{if(didSwipe){didSwipe=false;return;}tab("analyse");renderResult(item.result,item.url,false,item.id);};
+    const del=create("button","history-delete","×");del.type="button";del.setAttribute("aria-label","Supprimer cette analyse");del.onclick=()=>deleteAnalysis(item);
+    wrap.append(row,del);container.append(wrap);
   }
+}
+async function deleteAnalysis(item){
+  if(!analyses.some(a=>a.id===item.id))return;
+  const index=analyses.findIndex(a=>a.id===item.id);
+  analyses=analyses.filter(a=>a.id!==item.id);
+  if(currentResultId===item.id){$("result-panel").hidden=true;currentResultId=null;}
+  await persist();renderRecent();
+  const status=$("history-undo");clearTimeout(undoTimer);status.hidden=false;status.replaceChildren(document.createTextNode("Analyse supprimée. "));
+  const undo=create("button","text-btn","Annuler");undo.type="button";undo.onclick=async()=>{if(!analyses.some(a=>a.id===item.id))analyses.splice(Math.min(index,analyses.length),0,item);await persist();status.hidden=true;renderRecent();};status.append(undo);
+  undoTimer=setTimeout(()=>{status.hidden=true;},10000);
+}
+$("history-toggle").onclick=()=>{showAllHistory=!showAllHistory;renderRecent();};
+function refreshSelect(select,values,placeholder,unknown=false){
+  const value=select.value;select.replaceChildren(new Option(placeholder,""));
+  const unique=new Map();for(const v of values){if(v&&v.trim()&&!unique.has(ReelLibrary.normalize(v)))unique.set(ReelLibrary.normalize(v),v);}
+  for(const [key,name] of [...unique].sort((a,b)=>a[1].localeCompare(b[1],"fr")))select.append(new Option(name,key));
+  if(unknown)select.append(new Option("Style non renseigné","unknown"));
+  if([...select.options].some(o=>o.value===value))select.value=value;
 }
 function renderLibrary(){
   $("library-count").textContent=library.length+" morceau"+(library.length===1?" enregistré":"x enregistrés");
-  const search=$("search").value.toLowerCase().trim(), list=$("library-list");list.replaceChildren();
-  const visible=library.filter(t=>(t.title+" "+t.artist).toLowerCase().includes(search)&&(filter==="all"||(filter==="saved"?t.added:!t.added)));
+  refreshSelect($("artist-filter"),library.map(t=>t.artist),"Tous les artistes");
+  refreshSelect($("genre-filter"),library.flatMap(t=>t.genres||[]),"Tous les styles",library.some(t=>!t.genres?.length));
+  const search=$("search").value, list=$("library-list");list.replaceChildren();
+  const visible=ReelLibrary.filterTracks(library,{search,filter,artist:$("artist-filter").value,genre:$("genre-filter").value});
   if(!visible.length){list.append(create("div","empty",library.length?"Aucun morceau correspondant.":"Ta bibliothèque est vide. Analyse un Reel pour commencer."));return;}
   for(const t of visible)list.append(trackEl(t,true));
 }
 $("search").oninput=renderLibrary;
+$("artist-filter").onchange=renderLibrary;$("genre-filter").onchange=renderLibrary;
+$("duplicates").onclick=()=>{
+  const panel=$("duplicate-result"),groups=ReelLibrary.duplicateGroups(library),ambiguous=ReelLibrary.possibleDuplicates(library);
+  panel.hidden=false;panel.replaceChildren(create("h3",null,"Doublons de la bibliothèque"));
+  const count=groups.reduce((n,g)=>n+g.length-1,0);
+  panel.append(create("p","small",count+" doublon(s) fusionnable(s) · "+ambiguous.length+" titre(s) à vérifier"));
+  for(const g of groups.slice(0,20))panel.append(create("p","small",library[g[0]].title+" — "+(library[g[0]].artist||"Artiste inconnu")+" · "+g.length+" occurrences"));
+  if(count){const btn=create("button","secondary","Fusionner "+count+" doublon(s)");btn.type="button";btn.onclick=async()=>{library=ReelLibrary.mergeDuplicates(library);await persist();renderLibrary();$("duplicates").click();};panel.append(btn);}
+  for(const g of ambiguous.slice(0,20))panel.append(create("p","small",g[0].title+" — "+g.map(t=>t.artist||"Artiste inconnu").join(" / ")+" (non fusionnés automatiquement)"));
+  if(!count&&!ambiguous.length)panel.append(create("p","small","Aucun doublon détecté."));
+};
+$("verify-library").onclick=async()=>{
+  if(catalogBusy||busy){message($("library-status"),"Attends la fin de l'analyse en cours.",true);return;}
+  const pending=library.filter(t=>t.artist&&(!spotify(t)||t.catalog_status!=="verified"||!t.genres?.length)).sort((a,b)=>(a.catalog_checked||0)-(b.catalog_checked||0));
+  if(!pending.length){message($("library-status"),"Tous les morceaux avec artiste sont déjà vérifiés.");return;}
+  catalogBusy=true;$("verify-library").disabled=true;
+  try{
+    const batch=pending.slice(0,6);message($("library-status"),"Vérification de "+batch.length+" morceau(x)…");
+    const data=await req("/api/catalog",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({tracks:batch.map(t=>({title:t.title,artist:t.artist}))})});
+    data.tracks.forEach((value,i)=>{if(batch[i]&&keyOf(batch[i])===keyOf(value)){const clean=safeTrack({...batch[i],...value,spotify_url:spotify(value)||spotify(batch[i]),genres:value.genres?.length?value.genres:batch[i].genres});Object.assign(batch[i],clean);}});
+    await persist();renderLibrary();message($("library-status"),"Vérification terminée · "+data.tracks.filter(t=>spotify(t)).length+" lien(s) direct(s). "+Math.max(0,pending.length-batch.length)+" autre(s) morceau(x) en attente.");
+  }catch(e){message($("library-status"),e.message,true);}finally{catalogBusy=false;$("verify-library").disabled=false;runQueue();}
+};
 document.querySelectorAll("[data-filter]").forEach(b=>b.onclick=()=>{filter=b.dataset.filter;document.querySelectorAll("[data-filter]").forEach(x=>x.classList.toggle("active",x===b));renderLibrary();});
-function showSettings(){const s=settings();$("backend-url").value=s.backend;$("access-code").value=s.code;message($("config-status"),"");$("settings").showModal();}
+function renderCredits(){
+  const c=lastCredits||{};
+  $("apify-credit").textContent=typeof c.apify_free?.remaining==="number"?c.apify_free.remaining.toFixed(2)+" $":c.apify_free?.reason||"À actualiser";
+  $("gemini-requests").textContent=Number.isFinite(c.gemini_usage?.requests)?String(c.gemini_usage.requests):"—";
+  $("gemini-tokens").textContent=Number.isFinite(c.gemini_usage?.tokens)?c.gemini_usage.tokens.toLocaleString("fr-BE"):"—";
+  $("credit-note").textContent=(c.gemini_usage?.limited?"Quota Gemini atteint lors d'une requête récente. ":"")+"Compteurs locaux sur 24 h, réinitialisés au redémarrage du serveur. Le quota officiel est dans AI Studio."+(c.checked?" Apify actualisé à "+new Date(c.checked).toLocaleTimeString("fr-BE",{hour:"2-digit",minute:"2-digit"})+".":"");
+  $("cache-count").textContent=analysisCache.length+" analyse(s) en cache";
+}
+function showSettings(){const s=settings();$("backend-url").value=s.backend;$("access-code").value=s.code;message($("config-status"),"");renderCredits();$("settings").showModal();}
 $("settings-open").onclick=showSettings;$("settings-close").onclick=()=>$("settings").close();
 function saveSettings(){
   const endpoint=validBackend($("backend-url").value.trim());localStorage.setItem("rf-backend",endpoint);localStorage.setItem("rf-code",$("access-code").value.trim());return {backend:endpoint,code:$("access-code").value.trim()};
@@ -218,10 +303,68 @@ async function req(path,options={},s=settings()){
   return data;
 }
 $("settings-form").onsubmit=e=>{e.preventDefault();try{saveSettings();$("settings").close();}catch(err){message($("config-status"),err.message,true);}};
-$("check-server").onclick=async()=>{const el=$("config-status"),btn=$("check-server");btn.disabled=true;message(el,"Connexion… Render peut prendre une minute pour se réveiller.");try{const s=saveSettings(),r=await req("/api/config",{},s);message(el,"Serveur connecté.\nGemini : "+(r.gemini?"configuré ("+r.model+")":"clé manquante")+"\nOffre Gemini gratuite : "+(r.gemini_free_confirmed?"confirmée manuellement":"non confirmée, analyse bloquée")+"\nApify : "+(r.apify_free?.reason||"offre non vérifiée")+(typeof r.apify_free?.remaining==="number"?" Crédit restant : "+r.apify_free.remaining+" $":""));}catch(err){message(el,err.message,true);}finally{btn.disabled=false;}};
+$("check-server").onclick=async()=>{const el=$("config-status"),btn=$("check-server");btn.disabled=true;message(el,"Connexion… Render peut prendre une minute pour se réveiller.");try{const s=saveSettings(),r=await req("/api/config",{},s);lastCredits={apify_free:r.apify_free,gemini_usage:r.gemini_usage,checked:Date.now()};renderCredits();await persist();message(el,"Serveur connecté.\nGemini : "+(r.gemini?"configuré ("+r.model+")":"clé manquante")+"\nOffre Gemini gratuite : "+(r.gemini_free_confirmed?"confirmée manuellement":"non confirmée, analyse bloquée")+"\nApify : "+(r.apify_free?.reason||"offre non vérifiée")+(typeof r.apify_free?.remaining==="number"?" Crédit restant : "+r.apify_free.remaining+" $":""));}catch(err){message(el,err.message,true);}finally{btn.disabled=false;}};
+$("clear-cache").onclick=async()=>{analysisCache=[];await persist();renderCredits();message($("config-status"),"Cache des analyses vidé. Bibliothèque et historique conservés.");};
 $("paste").onclick=async()=>{try{$("reel-url").value=(await navigator.clipboard.readText()).trim();}catch{message($("form-message"),"Appuie longuement sur le champ pour coller.");$("reel-url").focus();}};
-function setBusy(on){busy=on;$("analyse-button").disabled=on;$("analyse-button").firstElementChild.textContent=on?"Analyse en cours…":"Analyser le Reel";$("progress").hidden=!on;}
-async function poll(id,url){
+function setBusy(on){busy=on;$("analyse-button").firstElementChild.textContent=on?"Ajouter à la file d'attente":"Analyser le Reel";$("progress").hidden=!on;renderQueue();}
+function cacheResult(r,url,original,mode,id){
+  if(!url||!r.tracks?.length)return;
+  const copy={...r,can_continue:false,remaining:[],continue_until:null,inspection_until:null};
+  const urls=[...new Set([url,original].filter(Boolean))];
+  analysisCache=analysisCache.filter(c=>!(c.mode===mode&&c.urls?.some(u=>urls.includes(u))));
+  analysisCache.unshift({id,date:new Date().toISOString(),mode,urls,result:copy});analysisCache=analysisCache.slice(0,100);
+}
+function cachedFor(item){
+  if(item.force||item.video||item.description||!item.url)return null;
+  return analysisCache.find(c=>c.mode===item.mode&&c.urls?.includes(item.url)&&Date.now()-Date.parse(c.date)<30*86400000);
+}
+async function restoreCache(item,cached){
+  const r={...cached.result,tracks:cached.result.tracks.map(safeTrack).filter(Boolean),from_cache:true};
+  const url=cached.urls[0],id=cached.id;
+  for(const t of r.tracks)mergeTrack(t,url);
+  analyses=analyses.filter(a=>a.id!==id);analyses.unshift({id,date:new Date().toISOString(),url,original:item.url,mode:item.mode,result:r});analyses=analyses.slice(0,100);
+  await persist();renderRecent();renderLibrary();renderResult(r,url,false,id);
+}
+function renderQueue(){
+  const panel=$("queue-panel"),list=$("queue-list");panel.hidden=!queue.length;list.replaceChildren();
+  $("queue-play").textContent=queuePaused?"Reprendre":"Pause";
+  for(const item of queue){
+    const row=create("div","queue-row"),body=create("div");
+    const label=item.url?item.url.replace("https://www.instagram.com/","Instagram · "):"Vidéo / description importée";
+    body.append(create("strong",null,label),create("small",null,(item.status==="active"?"Analyse en cours":item.status==="starting"?"Connexion":item.status==="failed"?"À relancer":item.status==="uncertain"?"À vérifier":"En attente")+" · "+(MODES[item.mode]||"Intelligent")+(item.error?" · "+item.error:"")));
+    row.append(body);
+    if(!["active","starting"].includes(item.status)){
+      if(["failed","uncertain"].includes(item.status)){const retry=create("button","text-btn","Relancer");retry.type="button";retry.onclick=async()=>{item.status="pending";item.error="";queuePaused=false;await persist();renderQueue();runQueue();};row.append(retry);}
+      const remove=create("button","text-btn","Retirer");remove.type="button";remove.onclick=async()=>{queue=queue.filter(q=>q.id!==item.id);await persist();renderQueue();};row.append(remove);
+    }
+    list.append(row);
+  }
+}
+$("queue-play").onclick=async()=>{queuePaused=!queuePaused;await persist();renderQueue();if(!queuePaused)runQueue();};
+async function runQueue(){
+  if(busy||catalogBusy||queuePaused)return;
+  const item=queue.find(q=>q.status==="pending");
+  if(!item)return;
+  setBusy(true);let completed=false;
+  try{
+    const cached=cachedFor(item);
+    if(cached){await restoreCache(item,cached);completed=true;return;}
+    item.status="starting";await persist();renderQueue();
+    $("stage").textContent="Connexion au serveur… (jusqu'à une minute)";renderSources($("live-sources"),{});message($("form-message"),"");
+    const form=new FormData();form.append("url",item.url);form.append("description",item.description||"");form.append("mode",item.mode);if(item.video)form.append("video",item.video,item.video.name||"video.mp4");
+    const r=await req("/api/jobs",{method:"POST",body:form});
+    item.status="active";item.jobId=r.id;item.canonical=r.url;localStorage.setItem("rf-job",JSON.stringify({id:r.id,url:r.url,queueId:item.id}));await persist();renderQueue();
+    await poll(r.id,r.url,item);completed=true;
+  }catch(err){
+    item.status="failed";item.error=err.message;queuePaused=true;
+    if(!err.status&&item.jobId){item.status="uncertain";item.error="Connexion interrompue ; vérifie avant de relancer.";}
+    message($("form-message"),err.message,true);
+  }finally{
+    if(completed)queue=queue.filter(q=>q.id!==item.id);
+    localStorage.removeItem("rf-job");setBusy(false);await persist();renderQueue();if(!queuePaused)runQueue();
+  }
+}
+async function poll(id,url,item=null){
   setBusy(true);
   for(let i=0;i<180;i++){
     let job;try{job=await req("/api/jobs/"+encodeURIComponent(id));}catch(e){if(!e.status||e.status>=500){$("stage").textContent="Reconnexion au serveur…";await sleep(3500);continue;}throw e;}
@@ -230,9 +373,12 @@ async function poll(id,url){
     if(job.status==="done"){
       const r=job.result; r.tracks=(r.tracks||[]).map(safeTrack).filter(Boolean); r.albums=safeAlbums(r.albums);
       for(const t of r.tracks)mergeTrack(t,url);
-      const old=analyses.find(a=>a.id===id);
+      const old=analyses.find(a=>a.id===id),mode=item?.mode||old?.mode||job.mode||"smart",original=item?.url||old?.original||url;
       analyses=analyses.filter(a=>a.id!==id);
-      analyses.unshift({id,date:old?.date||new Date().toISOString(),url,result:r});analyses=analyses.slice(0,100);
+      analyses.unshift({id,date:old?.date||new Date().toISOString(),url,original,mode,result:r});analyses=analyses.slice(0,100);
+      if(!(item?.video||item?.description)&&!(old?.manual))cacheResult(r,url,original,mode,id);
+      analyses[0].manual=!!(item?.video||item?.description||old?.manual);
+      if(r.gemini_usage){lastCredits={...(lastCredits||{}),gemini_usage:r.gemini_usage};renderCredits();}
       await persist();renderRecent();renderLibrary();renderResult(r,url,false,id);localStorage.removeItem("rf-job");return;
     }
     await sleep(2500);
@@ -251,20 +397,23 @@ async function continueResult(id,url,result,btn){
   }catch(err){
     if(err.status===404){result.can_continue=false;result.remaining=[];await persist();renderResult(result,url,false,id);}
     message($("form-message"),err.message,true);localStorage.removeItem("rf-job");
-  }finally{setBusy(false);btn.disabled=false;}
+  }finally{setBusy(false);btn.disabled=false;runQueue();}
 }
 $("analysis-form").onsubmit=async e=>{
-  e.preventDefault();if(busy)return;message($("form-message"),"");$("result-panel").hidden=true;
+  e.preventDefault();message($("form-message"),"");
   try{
     const s=settings();if(!s.backend||!s.code){showSettings();throw Error("Renseigne ton serveur et le code d’accès dans les réglages.");}
-    const url=normalizeUrl($("reel-url").value), description=$("description").value.trim(), video=$("video").files[0];
+    const url=normalizeUrl($("reel-url").value), description=$("description").value.trim(), video=$("video").files[0],mode=$("analysis-mode").value,force=$("force-analysis").checked;
     if(!url&&!description&&!video)throw Error("Ajoute un lien Instagram, une vidéo ou une description.");
     if(video&&video.size>20*1024*1024)throw Error("Vidéo trop volumineuse (20 Mo maximum).");
-    setBusy(true);$("stage").textContent="Connexion au serveur… (jusqu’à une minute)";renderSources($("live-sources"),{});
-    const form=new FormData();form.append("url",url);form.append("description",description);if(video)form.append("video",video);
-    const r=await req("/api/jobs",{method:"POST",body:form},s);
-    localStorage.setItem("rf-job",JSON.stringify({id:r.id,url:r.url}));await poll(r.id,r.url);
-  }catch(err){message($("form-message"),err.message,true);localStorage.removeItem("rf-job");}finally{setBusy(false);}
+    if(queue.length>=8)throw Error("La file d'attente est pleine (8 Reels maximum).");
+    if(url&&queue.some(q=>q.url===url&&q.mode===mode&&!["failed","uncertain"].includes(q.status)))throw Error("Ce Reel est déjà dans la file d'attente.");
+    if(video&&queue.some(q=>q.video))throw Error("Une vidéo importée est déjà en attente.");
+    queue.push({id:crypto.randomUUID(),url,description,video:video||null,mode,force,status:"pending"});
+    localStorage.setItem("rf-mode",mode);$("reel-url").value="";$("description").value="";$("video").value="";$("force-analysis").checked=false;
+    await persist();renderQueue();if(busy||queuePaused)message($("form-message"),"Reel ajouté à la file d'attente.");
+    runQueue();
+  }catch(err){message($("form-message"),err.message,true);}
 };
 $("demo").onclick=()=>{const t=[{title:"Nude",artist:"Radiohead",confidence:"forte",sources:["texte"],evidence:"Exemple de titre affiché à l’écran."},{title:"Space Song",artist:"Beach House",confidence:"probable",sources:["shazam"],evidence:"Exemple de correspondance audio."},{title:"Japanese Denim",artist:"Daniel Caesar",confidence:"incertaine",sources:["audio"],evidence:"Exemple de piste à vérifier."}];renderResult({tracks:t,sources:{metadata:"exemple",description:"exemple",fingerprint:"exemple",sample:"exemple",video:"exemple"},warnings:[]},"",true);};
 $("export").onclick=()=>{const data=JSON.stringify({version:1,library,analyses},null,2),url=URL.createObjectURL(new Blob([data],{type:"application/json"})),a=create("a");a.href=url;a.download="reelfinder-sauvegarde.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);};
@@ -273,6 +422,9 @@ $("import-file").onchange=async e=>{try{const f=e.target.files[0];if(!f)return;i
 window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();installEvent=e;$("install").hidden=false;});
 $("install").onclick=async()=>{if(installEvent){await installEvent.prompt();installEvent=null;$("install").hidden=true;}};
 if("serviceWorker"in navigator)navigator.serviceWorker.register("./sw.js").catch(()=>{});
-(async()=>{try{await load();renderRecent();renderLibrary();}catch{message($("form-message"),"Stockage local indisponible. Vérifie les réglages du navigateur.",true);}
+(async()=>{try{await load();renderRecent();renderLibrary();renderCredits();renderQueue();const mode=localStorage.getItem("rf-mode");if(MODES[mode])$("analysis-mode").value=mode;}catch{message($("form-message"),"Stockage local indisponible. Vérifie les réglages du navigateur.",true);}
  receiveSharedLink();
- const pending=localStorage.getItem("rf-job");if(pending){try{const j=JSON.parse(pending);await poll(j.id,j.url);}catch(e){message($("form-message"),e.message,true);localStorage.removeItem("rf-job");}finally{setBusy(false);}}})();
+ const pending=localStorage.getItem("rf-job");
+ if(pending){let item;try{const j=JSON.parse(pending);item=queue.find(q=>q.id===j.queueId);await poll(j.id,j.url,item);if(item)queue=queue.filter(q=>q!==item);}catch(e){if(item){item.status="failed";item.error=e.message;queuePaused=true;}message($("form-message"),e.message,true);}finally{localStorage.removeItem("rf-job");setBusy(false);}}
+ queue.forEach(q=>{if(["starting","active"].includes(q.status)){q.status="uncertain";q.error="Analyse interrompue. Relance seulement si nécessaire.";queuePaused=true;}});
+ if(db)await persist();renderQueue();runQueue();})();

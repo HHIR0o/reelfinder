@@ -94,6 +94,22 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(events['video']['status'],'response')
         self.assertEqual(result['tracks'],[])
         self.assertNotIn('inspection',result)
+    def test_quick_mode_skips_media_and_continues_without_new_scrape(self):
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]) as scrape,patch('core.video_from_cdn',return_value=VIDEO) as download,patch('core.extract_media',return_value=MEDIA) as extract,patch('core.shazam_scan',return_value=SCAN),patch('core.gemini_analyze',return_value=COMPLETE):
+            quick=analyze(URL,'',None,lambda *_:None,mode='quick')
+            self.assertTrue(quick['can_continue'])
+            self.assertEqual(quick['mode'],'quick')
+            download.assert_not_called()
+            extract.assert_not_called()
+            final=continue_analysis(quick['_resume'],lambda *_:None)
+            scrape.assert_called_once()
+            extract.assert_called_once()
+            self.assertTrue(final['tracks'])
+    def test_deep_mode_runs_full_video_even_if_sample_is_complete(self):
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]),patch('core.video_from_cdn',return_value=VIDEO),patch('core.extract_media',return_value=MEDIA),patch('core.shazam_scan',return_value=SCAN),patch('core.gemini_analyze',return_value=COMPLETE) as ai:
+            result=analyze(URL,'',None,lambda *_:None,mode='deep')
+        self.assertEqual(ai.call_count,2)
+        self.assertFalse(result['can_continue'])
     def test_explicit_timestamped_title_reference_not_discarded(self):
         raw=match('Jigsaw falling into place','Radiohead','texte')
         raw['tracks'][0]['evidence']="Le titre est écrit à l'écran à 00:08 et la pochette est affichée."

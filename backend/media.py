@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import wave
+import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -63,11 +64,70 @@ def clip_windows(duration):
     return [round(end * i / (count - 1), 2) for i in range(count)]
 
 
+def audio_transitions(audio):
+    """Cheap acoustic boundaries: changes in loudness and waveform shape.
+    These are search hints, not proof that the song changed.
+    """
+    features=[]
+    with wave.open(io.BytesIO(audio),"rb") as src:
+        rate=src.getframerate()
+        if src.getsampwidth()!=2 or rate<=0:
+            return []
+        block=rate
+        while True:
+            raw=src.readframes(block)
+            if len(raw)<rate:
+                break
+            samples=struct.unpack("<"+"h"*(len(raw)//2),raw)[::8*src.getnchannels()]
+            if len(samples)<2:
+                break
+            energy=math.sqrt(sum(v*v for v in samples)/len(samples))
+            derivative=math.sqrt(sum((b-a)**2 for a,b in zip(samples,samples[1:]))/(len(samples)-1))
+            zcr=sum((a>=0)!=(b>=0) for a,b in zip(samples,samples[1:]))/(len(samples)-1)
+            features.append((math.log1p(energy),derivative/max(energy,1),zcr))
+    candidates=[]
+    for i in range(2,len(features)-2):
+        a=[sum(features[j][k] for j in (i-2,i-1))/2 for k in range(3)]
+        b=[sum(features[j][k] for j in (i,i+1))/2 for k in range(3)]
+        score=abs(a[0]-b[0])+.8*abs(a[1]-b[1])+3*abs(a[2]-b[2])
+        if score>0.85:
+            candidates.append((score,float(i)))
+    result=[]
+    for _,offset in sorted(candidates,reverse=True):
+        if all(abs(offset-old)>=7 for old in result):
+            result.append(offset)
+        if len(result)>=4:
+            break
+    return sorted(result)
+
+
+def adaptive_windows(duration, transitions):
+    regular=clip_windows(duration)
+    if not transitions or len(regular)<=2:
+        return regular
+    end=max(0,duration-CLIP_SECONDS)
+    anchors=[0.,end]
+    target=len(regular)
+    for t in transitions:
+        if len(anchors)>=target:
+            break
+        start=round(max(0,min(end,t+0.5)),2)
+        if all(abs(start-x)>=4 for x in anchors):
+            anchors.append(start)
+    remaining=list(regular)
+    while len(anchors)<target and remaining:
+        candidate=max(remaining,key=lambda p:min(abs(p-x) for x in anchors))
+        remaining.remove(candidate)
+        if all(abs(candidate-x)>=2 for x in anchors):
+            anchors.append(candidate)
+    return sorted(set(anchors))
+
+
 def audio_clips(audio):
     with wave.open(io.BytesIO(audio), "rb") as src:
         rate = src.getframerate()
         duration = src.getnframes() / rate
-        windows = clip_windows(duration)
+        windows = adaptive_windows(duration,audio_transitions(audio))
         result = []
         for offset in windows:
             src.setpos(min(src.getnframes(), int(offset * rate)))
@@ -98,13 +158,31 @@ def recognized_track(response):
     return title.strip()[:180], artist.strip()[:180]
 
 
+def recognized_spotify(response):
+    """Direct provider link only on a real fingerprint match."""
+    if not recognized_track(response):
+        return ""
+    hub=field(field(response,"track"),"hub")
+    for provider in field(hub,"providers") or []:
+        if str(field(provider,"type")).upper()!="SPOTIFY":
+            continue
+        for action in field(provider,"actions") or []:
+            uri=field(action,"uri")
+            if not isinstance(uri,str):
+                continue
+            match=re.fullmatch(r"(?:spotify:track:|https://open\.spotify\.com/track/)([a-zA-Z0-9]{22})(?:[?].*)?",uri)
+            if match:
+                return "https://open.spotify.com/track/"+match[1]
+    return ""
+
+
 async def _recognize(clips):
     from shazamio import Shazam
     from shazamio.client import HTTPClient
     from aiohttp_retry import ExponentialRetry
     # Do not retry an upstream rate limit or block; use a single request per clip.
     client = HTTPClient(retry_options=ExponentialRetry(attempts=1))
-    matches, attempted, failed = [], 0, False
+    matches, attempted, failed, links = [], 0, False, {}
     try:
         async with Shazam(http_client=client) as shazam:
             for offset, chunk in clips:
@@ -114,6 +192,9 @@ async def _recognize(clips):
                     match = recognized_track(reply)
                     if match:
                         matches.append((offset, *match))
+                        link=recognized_spotify(reply)
+                        if link:
+                            links[offset]=link
                 except Exception:
                     failed = True
                     break
@@ -127,11 +208,13 @@ async def _recognize(clips):
                     await pending
             except Exception:
                 pass
-    return matches, attempted, failed
+    return matches, attempted, failed, links
 
 
 def shazam_scan(audio):
     clips, gaps = audio_clips(audio)
-    matches, attempted, failed = asyncio.run(_recognize(clips))
+    matches, attempted, failed, links = asyncio.run(_recognize(clips))
+    changes=[b[0] for a,b in zip(matches,matches[1:]) if (a[1].casefold(),a[2].casefold())!=(b[1].casefold(),b[2].casefold())]
     return {"matches": matches, "attempted": attempted, "total": len(clips),
-            "partial": gaps or failed, "failed": failed}
+            "partial": gaps or failed, "failed": failed, "changes":changes,
+            "transitions":audio_transitions(audio),"spotify_links":links}

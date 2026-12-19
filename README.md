@@ -69,7 +69,7 @@ Pour un essai réel, utiliser un Reel public dont on connaît déjà les titres 
 3. cliquer Spotify et vérifier les titres ; les liens sont des recherches et ne garantissent pas la fiche exacte.
 4. contrôler la bibliothèque, le marquage et l'export.
 
-ReelFinder 1.6.3 : récupération du crédit audio et de la description Instagram, puis
+ReelFinder 1.7.0 : récupération du crédit audio et de la description Instagram, puis
 extraction locale de l'audio et des images du Reel par FFmpeg. ShazamIO reconnaît les
 morceaux réellement joués dans au maximum 8 extraits de 12 secondes, sans tentative
 de contournement si le service refuse ou limite une requête. Gemini reçoit la piste
@@ -90,6 +90,30 @@ Les titres visibles et les noms prononcés sont maintenant renvoyés dans des
 champs de transcription distincts, afin que le filtre ne rejette pas un morceau
 simplement parce que Gemini résume sa preuve au lieu de répéter son titre.
 Une attribution d'artiste contradictoire entre deux analyses visuelles reste à vérifier.
+
+### Nouveautés 1.7
+
+- MusicBrainz valide les titres et artistes observés. Les relations d'enregistrement,
+  ListenBrainz Labs et les liens de fournisseur ShazamIO servent à obtenir des URL
+  Spotify directes. iTunes Search complète les styles et permet une recherche
+  d'identifiant via les métadonnées. Sans correspondance exploitable, aucun lien
+  Spotify n'est inventé. Un catalogue confirme l'existence d'un titre, pas son
+  occurrence dans le Reel ni sa version audio exacte.
+- L'analyse locale de transitions acoustiques adapte les extraits ShazamIO sans
+  dépasser leur nombre habituel. Ces transitions sont des indices, pas des
+  identifications. Les changements confirmés sont les empreintes distinctes.
+- Rapide : titre Instagram et description ; intelligent : analyse progressive ;
+  approfondi : vidéo complète si la requête initiale a abouti. La reprise
+  du mode rapide réutilise les métadonnées déjà récupérées.
+- File d'attente et cache de 100 analyses utiles (30 jours) sur l'appareil ;
+  les liens sont traités un par un quand l'application est ouverte. Une erreur
+  met la file en pause. Le cache est indépendant de l'historique et peut être vidé.
+- Historique effaçable par swipe gauche ou bouton, avec annulation ; favoris,
+  filtres d'artiste/style, vérification de la bibliothèque par lots de six et
+  fusion prudente des doublons avec conservation des favoris et origines.
+- Le compteur Gemini représente les requêtes et tokens rapportés à ReelFinder
+  dans les dernières 24 heures du processus Render, pas le quota global officiel.
+  Le solde Apify est relevé au moment de la vérification des réglages.
 L'échantillonnage local couvre au maximum 180 secondes et les extraits brefs peuvent être manqués.
 La vidéo complète n'est analysée que si les indices sont insuffisants, ou à la demande
 via Continuer à analyser. La reprise utilise les informations précédentes sans nouvelle

@@ -4,6 +4,7 @@ import os
 import re
 import time
 import unicodedata
+import threading
 from pathlib import Path
 from urllib.parse import urlsplit, quote, urlencode, urljoin
 from urllib.request import Request, build_opener, HTTPRedirectHandler
@@ -13,8 +14,19 @@ from media import extract_media, shazam_scan
 
 MAX_VIDEO = 20 * 1024 * 1024
 SOURCES = {"description", "texte", "parole", "audio", "metadata", "shazam", "pochette"}
-APP_VERSION = "1.6.3"
+APP_VERSION = "1.7.0"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+GEMINI_USAGE=[]
+USAGE_LOCK=threading.Lock()
+
+
+def gemini_usage():
+    with USAGE_LOCK:
+        now=time.time()
+        GEMINI_USAGE[:]=[entry for entry in GEMINI_USAGE if now-entry["time"]<86400]
+        return {"requests":len(GEMINI_USAGE),"tokens":sum(e.get("tokens",0) for e in GEMINI_USAGE),
+                "responses":sum(e.get("success",False) for e in GEMINI_USAGE),
+                "limited":any(e.get("limited",False) for e in GEMINI_USAGE)}
 
 def reel_url(value, *, resolve=True):
     p = urlsplit(value.strip())
@@ -183,6 +195,8 @@ def grounded_tracks(raw, data, video=False, *, frames=False, audio=False):
             supported.append("pochette")
             credited.append("pochette")
             track["confidence"]="probable"
+            if cover_title:
+                track["album_hint"]=cover_title
         if not credited:
             track["artist"] = ""
             track["spotify"] = spotify(title,"")
@@ -427,9 +441,20 @@ def gemini_analyze(data, video=None, *, audio=None, frames=()):
             for seconds, image in frames:
                 parts.append(types.Part.from_text(text=f"Image échantillonnée vers {seconds:.0f} secondes."))
                 parts.append(types.Part.from_bytes(data=image, mime_type="image/jpeg"))
-        response = client.models.generate_content(model=GEMINI_MODEL, contents=parts,
-            config=types.GenerateContentConfig(response_mime_type="application/json",
-                response_json_schema=SCHEMA, temperature=0.1, max_output_tokens=4096))
+        entry={"time":time.time(),"tokens":0,"success":False}
+        with USAGE_LOCK:
+            GEMINI_USAGE.append(entry)
+        try:
+            response = client.models.generate_content(model=GEMINI_MODEL, contents=parts,
+                config=types.GenerateContentConfig(response_mime_type="application/json",
+                    response_json_schema=SCHEMA, temperature=0.1, max_output_tokens=4096))
+            usage=getattr(response,"usage_metadata",None)
+            with USAGE_LOCK:
+                entry.update(tokens=int(getattr(usage,"total_token_count",0) or 0),success=True)
+        except Exception as exc:
+            with USAGE_LOCK:
+                entry["limited"]=getattr(exc,"code",None)==429
+            raise
         return json.loads(response.text or "{}")
     finally:
         if uploaded:
@@ -443,9 +468,12 @@ def gemini_analyze(data, video=None, *, audio=None, frames=()):
 def shazam_tracks(scan):
     tracks = []
     for offset, title, artist in scan["matches"]:
-        tracks = merge_tracks(tracks, [{"title":title,"artist":artist,"sources":["shazam"],
+        new={"title":title,"artist":artist,"sources":["shazam"],
             "confidence":"forte","evidence":f"Correspondance ShazamIO : extrait vers {offset:.0f} s.",
-            "spotify":spotify(title,artist)}])
+            "spotify":spotify(title,artist)}
+        if scan.get("spotify_links",{}).get(offset):
+            new.update(spotify_url=scan["spotify_links"][offset],spotify_source="ShazamIO")
+        tracks = merge_tracks(tracks, [new])
     return tracks
 
 
@@ -532,6 +560,9 @@ def diagnostic_summary(raw, tracks, albums):
 
 def continue_analysis(state, progress, inspect=None):
     """Run the previously omitted full-video pass; retain all earlier confirmed tracks."""
+    if state.get("quick"):
+        return analyze(state["url"],state["manual_description"],state["video"],progress,inspect,
+                       mode="smart",initial=state)
     tracks = state["tracks"]
     albums = state.get("albums",[])
     sources = dict(state["sources"])
@@ -560,14 +591,21 @@ def continue_analysis(state, progress, inspect=None):
     return make_result(tracks, sources, warnings, albums=albums)
 
 
-def analyze(url, manual_description, manual_video, progress, inspect=None):
+def analyze(url, manual_description, manual_video, progress, inspect=None, *, mode="smart", initial=None):
     sources = {"metadata":"non accessible", "description":"non accessible",
                "fingerprint":"non analysée", "sample":"non analysés", "video":"non analysée"}
     details = {"description":"", "description_fournie":manual_description.strip()[:16000], "audio_instagram":None}
     warnings, tracks, albums, row = [], [], [], {}
     enabled = os.getenv("ENABLE_APIFY", "").lower() == "true" and bool(os.getenv("APIFY_TOKEN"))
     progress("Recherche du titre audio et de la description Instagram", sources)
-    if url and enabled:
+    if initial:
+        details=dict(initial["details"])
+        tracks=list(initial["tracks"])
+        albums=list(initial.get("albums",[]))
+        row=initial["row"]
+        sources.update(initial["sources"])
+        warnings=list(initial["warnings"])
+    if not initial and url and enabled:
         try:
             rows = actor_run(url,"details",1)
             row = rows[0] if rows else {}
@@ -580,11 +618,30 @@ def analyze(url, manual_description, manual_video, progress, inspect=None):
                 tracks = [credited]
         except Exception:
             warnings.append("Récupération des métadonnées via Apify impossible.")
-    if url and not details["description"]:
+    if not initial and url and not details["description"]:
         try: details["description"] = embedded_caption(url)
         except Exception: pass
     if details["description"] or details["description_fournie"]:
         sources["description"] = "récupérée" if details["description"] else "fournie"
+    if mode=="quick":
+        sources.update(fingerprint="ignorée (mode rapide)",sample="ignorées (mode rapide)",video="ignorée (mode rapide)")
+        if details["description"] or details["description_fournie"]:
+            progress("Analyse rapide de la description",sources)
+            try:
+                data=ai_data(details,tracks)
+                raw=gemini_analyze(data)
+                seen=grounded_tracks(raw,data)
+                tracks=merge_tracks(tracks,seen)
+                if inspect: inspect("sample",diagnostic_summary(raw,seen,[]))
+            except Exception:
+                warnings.append("Gemini description indisponible.")
+        can_continue=bool(manual_video or isinstance(row.get("videoUrl"),str))
+        resume={"quick":True,"url":url,"manual_description":manual_description,"video":manual_video,
+                "row":row,"tracks":tracks,"albums":albums,"sources":sources,"warnings":warnings,"details":details} if can_continue else None
+        result=make_result(tracks,sources,warnings,resume,albums)
+        result["remaining"]=["Audio, images et vidéo"] if resume else []
+        result["mode"]="quick"
+        return result
     video = manual_video
     if not video and isinstance(row.get("videoUrl"), str):
         progress("Récupération de la vidéo pour vérifier les autres morceaux", sources)
@@ -610,6 +667,8 @@ def analyze(url, manual_description, manual_video, progress, inspect=None):
                 found = shazam_tracks(scan)
                 tracks = merge_tracks(tracks, found)
                 sources["fingerprint"] = f'{len(found)} morceau(x), {scan["attempted"]}/{scan["total"]} extrait(s)'
+                if scan.get("changes"):
+                    sources["fingerprint"]+=f' · {len(scan["changes"])} changement(s) reconnu(s)'
                 if scan["partial"]:
                     warnings.append("Reconnaissance audio partielle : certaines portions n'ont pas été vérifiées.")
                     partial = True
@@ -655,7 +714,7 @@ def analyze(url, manual_description, manual_video, progress, inspect=None):
         state = {"tracks":tracks,"albums":albums,"sources":sources,"warnings":warnings,"details":details,"video":video}
         # Defer the full-video pass only after a credible check, or offer it on explicit retry
         # if the first Gemini request failed (no blind duplicate request on a possible quota error).
-        if (completion and frames and not partial) or ai_failed:
+        if (mode!="deep" and completion and frames and not partial) or ai_failed:
             sources["video"] = "à la demande"
             extra = "Vidéo complète non analysée. Tu peux poursuivre pour vérifier les passages manquants."
             return make_result(tracks, sources, warnings + [extra], state, albums)

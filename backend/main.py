@@ -8,7 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from core import analyze, continue_analysis, reel_url, MAX_VIDEO, GEMINI_MODEL, APP_VERSION, apify_free_status
+from core import analyze, continue_analysis, reel_url, MAX_VIDEO, GEMINI_MODEL, APP_VERSION, apify_free_status, gemini_usage, words
+from catalog import enrich_tracks
+from pydantic import BaseModel
 
 app = FastAPI(title="ReelFinder", docs_url=None, redoc_url=None, openapi_url=None)
 origins = [s.strip() for s in os.getenv("FRONTEND_ORIGINS", "https://hhir0o.github.io").split(",") if s.strip()]
@@ -53,6 +55,7 @@ def config(authorization: str = Header(default="")):
     return {"gemini": bool(os.getenv("GEMINI_API_KEY")), "model": GEMINI_MODEL,
             "gemini_free_confirmed": os.getenv("GEMINI_FREE_CONFIRMED","").lower()=="true",
             "instagram": enabled, "version":APP_VERSION, "shazamio":True,
+            "gemini_usage":gemini_usage(),"analysis_count_24h":sum(time.time()-t<86400 for t in starts),
             "apify_free": apify_free_status() if enabled else {"allowed":False,"reason":"Collecte désactivée."}}
 
 def prune_jobs(now):
@@ -75,7 +78,7 @@ def prune_jobs(now):
     for j in inspected[MAX_INSPECTIONS:]:
         j.pop("inspection",None)
 
-def worker(id_, url=None, description="", video=None, state=None):
+def worker(id_, url=None, description="", video=None, state=None, mode="smart"):
     def progress(stage, sources):
         with lock:
             jobs[id_].update(stage=stage, sources=dict(sources))
@@ -91,8 +94,22 @@ def worker(id_, url=None, description="", video=None, state=None):
             job["inspection_until"]=time.time()+RESUME_TTL
             prune_jobs(time.time())
     try:
-        result = continue_analysis(state,progress,inspect) if state else analyze(url, description, video, progress,inspect)
+        result = continue_analysis(state,progress,inspect) if state else analyze(url, description, video, progress,inspect,mode=mode)
         resume = result.pop("_resume",None)
+        tracks=result["tracks"]
+        if tracks:
+            progress("Vérification catalogue et liens Spotify",result["sources"])
+            enrich_tracks(tracks)
+            for track in tracks:
+                groups=set()
+                for source in track["sources"]:
+                    groups.add("empreinte" if source in ("shazam","audio") else "visuel" if source in ("texte","pochette") else source)
+                track["agreement"]=len(groups)
+                track["source_conflict"]=track.get("evidence","").startswith("Artistes proposés contradictoires") or any(words(other["title"])==words(track["title"]) and words(other["artist"]) and words(track["artist"]) and words(other["artist"])!=words(track["artist"]) for other in tracks)
+            result["sources"]["catalog"]=f'{sum(t.get("catalog_status")=="verified" for t in tracks)}/{len(tracks)} titre(s) vérifié(s) · {sum(bool(t.get("spotify_url")) for t in tracks)} lien(s) Spotify'
+        else:
+            result["sources"]["catalog"]="aucun titre à vérifier"
+        result["gemini_usage"]=gemini_usage()
         with lock:
             job = jobs[id_]
             job.update(status="done", stage="Analyse terminée", result=result, sources=result["sources"], created=time.time())
@@ -119,8 +136,10 @@ def worker(id_, url=None, description="", video=None, state=None):
 @app.post("/api/jobs", status_code=202)
 async def start(url: str = Form(default=""),
                 video: UploadFile | None = File(default=None), authorization: str = Header(default=""),
-                description: str = Form(default="")):
+                description: str = Form(default=""), mode: str = Form(default="smart")):
     authorize(authorization)
+    if mode not in ("quick","smart","deep"):
+        raise HTTPException(400,"Mode d'analyse invalide.")
     if not os.getenv("GEMINI_API_KEY"):
         raise HTTPException(503, "La clé GEMINI_API_KEY n'est pas encore configurée sur Render.")
     if os.getenv("GEMINI_FREE_CONFIRMED","").lower() != "true":
@@ -155,9 +174,9 @@ async def start(url: str = Form(default=""),
         if any(j["status"] == "running" for j in jobs.values()):
             raise HTTPException(409, "Une analyse est déjà en cours.")
         id_ = secrets.token_urlsafe(24)
-        jobs[id_] = {"status":"running", "stage":"Démarrage", "sources":{}, "created":now, "url":canonical}
+        jobs[id_] = {"status":"running", "stage":"Démarrage", "sources":{}, "created":now, "url":canonical,"mode":mode}
         starts.append(now)
-    executor.submit(worker, id_, canonical, description, media)
+    executor.submit(worker, id_, canonical, description, media, mode=mode)
     return {"id": id_, "url": canonical}
 
 @app.post("/api/jobs/{job_id}/continue", status_code=202)
@@ -179,6 +198,25 @@ def continue_job(job_id: str, authorization: str = Header(default="")):
         url = job["url"]
     executor.submit(worker,job_id,state=state)
     return {"id":job_id,"url":url}
+
+
+class CatalogBatch(BaseModel):
+    tracks: list[dict]
+
+
+@app.post("/api/catalog")
+def verify_catalogue(batch: CatalogBatch, authorization: str = Header(default="")):
+    authorize(authorization)
+    if not 1<=len(batch.tracks)<=6:
+        raise HTTPException(400,"Vérifie au maximum 6 morceaux à la fois.")
+    tracks=[]
+    for t in batch.tracks:
+        title=t.get("title")
+        artist=t.get("artist","")
+        if not isinstance(title,str) or not isinstance(artist,str) or not 1<=len(title.strip())<=180 or len(artist)>180:
+            raise HTTPException(400,"Titre ou artiste invalide.")
+        tracks.append({"title":title.strip(),"artist":artist.strip()})
+    return {"tracks":enrich_tracks(tracks,limit=6)}
 
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str, authorization: str = Header(default="")):
