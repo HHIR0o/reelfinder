@@ -1,0 +1,17 @@
+const assert = require("node:assert/strict");
+const {normalize,extract,readLaunch} = require("../docs/share.js");
+const reel = "https://www.instagram.com/reel/DesmpvOC8ka/";
+const short = "https://www.instagram.com/share/JQsNJgr3-";
+assert.equal(normalize(reel+"?igsh=abc"),reel);
+assert.equal(normalize(short),short);
+assert.equal(extract("Regarde ce Reel ! "+short+"."),short);
+assert.equal(extract("https://example.com", "Instagram "+reel),reel);
+assert.equal(extract("https://www.instagram.com.evil.test/reel/abc/"),"");
+assert.equal(extract("https://instagram.com@evil.test/reel/abc/"),"");
+assert.equal(extract("https://www.instagram.com/accounts/login/"),"");
+assert.deepEqual(readLaunch("https://hhir0o.github.io/reelfinder/?shared_text="+encodeURIComponent("Un Reel "+short)),{received:true,url:short});
+assert.deepEqual(readLaunch("https://hhir0o.github.io/reelfinder/?shared_url="+encodeURIComponent(reel)),{received:true,url:reel});
+assert.deepEqual(readLaunch("https://hhir0o.github.io/reelfinder/#share="+encodeURIComponent(reel)),{received:true,url:reel});
+assert.deepEqual(readLaunch("https://hhir0o.github.io/reelfinder/?shared_text=bonjour"),{received:true,url:""});
+assert.deepEqual(readLaunch("https://hhir0o.github.io/reelfinder/"),{received:false,url:""});
+console.log("12 tests de partage réussis.");

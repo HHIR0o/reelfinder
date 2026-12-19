@@ -12,11 +12,19 @@ const sleep = n => new Promise(resolve=>setTimeout(resolve,n));
 function message(el, value, error=false){el.hidden=!value;el.textContent=value||"";el.classList.toggle("error",error);}
 function normalizeUrl(value){
   if(!value.trim()) return "";
-  let u;try{u=new URL(value.trim());}catch{throw Error("Colle une adresse Instagram valide.");}
-  if(u.protocol!=="https:"||!["instagram.com","www.instagram.com"].includes(u.hostname)||u.username||u.password||u.port)throw Error("Lien Instagram Reel ou publication non valide.");
-  if(/^\/share\/(?:reel\/|p\/)?[\w-]{3,80}\/?$/.test(u.pathname))return "https://www.instagram.com"+u.pathname;
-  if(!/^\/(reel|reels|p)\/[\w-]{3,30}\/?$/.test(u.pathname))throw Error("Lien Instagram Reel ou publication non valide.");
-  return "https://www.instagram.com/"+u.pathname.split("/")[1].replace(/^reels$/,"reel")+"/"+u.pathname.split("/")[2]+"/";
+  const url=ReelShare.extract(value);
+  if(!url)throw Error("Lien Instagram Reel ou publication non valide.");
+  return url;
+}
+function receiveSharedLink(){
+  const launch=ReelShare.readLaunch(window.location.href);
+  if(!launch.received)return;
+  // Remove incoming data from the address bar; do not send it to the backend.
+  history.replaceState(null,"",location.pathname);
+  tab("analyse");
+  if(!launch.url){message($("form-message"),"Le partage ne contient pas de lien Instagram valide.",true);return;}
+  $("reel-url").value=launch.url;
+  message($("form-message"),"Reel reçu depuis le menu Partager. Appuie sur Analyser le Reel pour commencer.");
 }
 function validBackend(value){
   const u=new URL(value);
@@ -155,4 +163,5 @@ window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();installEven
 $("install").onclick=async()=>{if(installEvent){await installEvent.prompt();installEvent=null;$("install").hidden=true;}};
 if("serviceWorker"in navigator)navigator.serviceWorker.register("./sw.js").catch(()=>{});
 (async()=>{try{await load();renderRecent();renderLibrary();}catch{message($("form-message"),"Stockage local indisponible. Vérifie les réglages du navigateur.",true);}
+ receiveSharedLink();
  const pending=localStorage.getItem("rf-job");if(pending){try{const j=JSON.parse(pending);await poll(j.id,j.url);}catch(e){message($("form-message"),e.message,true);localStorage.removeItem("rf-job");}finally{setBusy(false);}}})();

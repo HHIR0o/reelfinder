@@ -48,6 +48,16 @@ et le même code APP_ACCESS_KEY, puis Tester la connexion. Le code est conservé
 le stockage local de l'appareil (pas dans le dépôt). Installer sur l'écran d'accueil :
 Safari → Partager → Sur l'écran d'accueil, ou Android → menu Chrome → Installer.
 
+### Partager directement depuis Instagram (Android)
+
+Installer ReelFinder comme application PWA avec Chrome. Dans Instagram, ouvrir Partager,
+puis le menu de partage externe (selon la version : « Partager via » ou « Plus »),
+choisir ReelFinder. Le lien est extrait du texte reçu et prérempli, sans analyse automatique.
+Appuyer sur « Analyser le Reel » pour confirmer. La fonctionnalité exige un navigateur
+Android compatible avec Web Share Target. En cas d'absence après une mise à jour,
+attendre l'actualisation du manifeste et, si nécessaire, réinstaller la PWA après
+avoir exporté la bibliothèque. Tester le traitement hors réseau : `node tests/test_share.js`.
+
 ## 4. Tests de fonctionnement
 
 Le bouton « Essayer un exemple » montre des résultats fictifs, sans requête réseau ni sauvegarde.
