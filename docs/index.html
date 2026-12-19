@@ -3,17 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://reelfinder-api-fvhs.onrender.com; frame-src https://open.spotify.com https://embed.music.apple.com; object-src 'none'; base-uri 'self'; form-action 'self'">
 <meta name="theme-color" content="#141613">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="description" content="Retrouve les musiques présentées dans tes Reels.">
-<link rel="manifest" href="./manifest.webmanifest?v=13">
+<link rel="manifest" href="./manifest.webmanifest?v=14">
 <link rel="apple-touch-icon" href="./icon-192.png">
 <link rel="icon" href="./icon-192.png">
-<link rel="stylesheet" href="./style.css?v=13">
+<link rel="stylesheet" href="./style.css?v=14">
 <title>ReelFinder</title>
 </head>
 <body>
-<div class="shell">
+<div class="shell" inert>
   <header class="topbar">
     <a class="brand" href="#analyse" aria-label="ReelFinder, accueil"><span class="logo"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5 13v6M10 8v16M15 4v24M20 10v12M25 14v4" stroke="currentColor" stroke-width="2.7" stroke-linecap="round"/></svg></span>reel<span>finder</span><span class="dot">.</span></a>
     <button id="settings-open" class="icon-btn" aria-label="Réglages" title="Réglages"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4v6M16 14v6" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round"/></svg></button>
@@ -90,9 +91,22 @@
 <dialog id="settings">
   <form id="settings-form" method="dialog">
     <div class="section-head"><h2>Réglages</h2><button type="button" class="icon-btn" id="settings-close" aria-label="Fermer">×</button></div>
-    <label for="backend-url">Adresse du serveur Render</label><input id="backend-url" type="url" placeholder="https://…onrender.com">
-    <label for="access-code">Code d'accès personnel</label><input id="access-code" type="password" autocomplete="off" placeholder="APP_ACCESS_KEY">
-    <p class="muted small">Le code reste sur cet appareil. Tes clés Gemini et Apify restent exclusivement sur Render.</p>
+    <div class="account-strip"><div><strong id="account-role">Espace personnel</strong><p class="small muted">Clés chiffrées sur cet appareil.</p></div><button id="lock-vault" type="button" class="secondary">Verrouiller</button></div>
+    <div class="credits-panel" id="invite-panel" hidden>
+      <h3>Inviter un ami</h3><p class="small muted">Un code valable 48 h. Chaque invité utilise ses propres clés API.</p>
+      <button id="create-invite" type="button" class="secondary">Créer un code d’invitation</button>
+      <div id="invite-result" hidden><label for="invite-code">Code à partager</label><textarea id="invite-code" rows="3" readonly></textarea><p id="invite-expiry" class="small muted"></p><button id="copy-invite" class="secondary" type="button">Copier le code</button></div>
+    </div>
+    <div class="credits-panel">
+      <h3>Mes clés API</h3>
+      <p id="keys-note" class="small muted"></p>
+      <label for="gemini-key">Clé Gemini</label><div class="secret-field"><input id="gemini-key" type="password" maxlength="512" autocomplete="off" spellcheck="false" placeholder="Clé API Google AI Studio"><button class="eye" type="button" data-eye="gemini-key" aria-label="Afficher la clé Gemini" aria-pressed="false"></button></div>
+      <label class="inline-check"><input id="gemini-free" type="checkbox">Je confirme que cette clé Gemini est dans un projet Free, sans facturation.</label>
+      <p class="small"><a href="https://aistudio.google.com/api-keys" target="_blank" rel="noopener noreferrer">Obtenir une clé Gemini ↗</a></p>
+      <label for="apify-key">Token Apify</label><div class="secret-field"><input id="apify-key" type="password" maxlength="512" autocomplete="off" spellcheck="false" placeholder="Token API Apify"><button class="eye" type="button" data-eye="apify-key" aria-label="Afficher le token Apify" aria-pressed="false"></button></div>
+      <p class="small"><a href="https://console.apify.com/settings/integrations" target="_blank" rel="noopener noreferrer">Obtenir un token Apify ↗</a></p>
+      <p class="small muted">Le serveur vérifie l’offre Apify Free avant chaque extraction. Les clés personnelles sont envoyées uniquement au serveur HTTPS lorsque nécessaire.</p>
+    </div>
     <button type="button" id="check-server" class="secondary">Tester la connexion</button>
     <p id="config-status" class="message" role="status" hidden></p>
     <div class="credits-panel"><h3>Quotas gratuits</h3><div class="credit-row"><span>Apify · crédit restant</span><strong id="apify-credit">À actualiser</strong></div><div class="credit-row"><span>Gemini · requêtes / 24 h</span><strong id="gemini-requests">—</strong></div><div class="credit-row"><span>Gemini · tokens reçus / 24 h</span><strong id="gemini-tokens">—</strong></div><p id="credit-note" class="small muted">Le compteur Gemini est local au serveur depuis son dernier redémarrage, pas un solde officiel.</p><a class="text-btn" target="_blank" rel="noopener noreferrer" href="https://aistudio.google.com/usage">Voir les limites réelles dans AI Studio ↗</a></div>
@@ -104,14 +118,46 @@
       <p class="small muted">0 = illimité. Les tentatives lancées sont comptées sur 24 h glissantes, même après redémarrage du serveur. Le cache et les reprises d'une analyse ne comptent pas. Les protections des offres gratuites restent actives.</p>
     </div>
     <button class="primary" type="submit">Enregistrer <span>→</span></button>
+    <div class="credits-panel"><h3>Réinitialisation locale</h3><p class="small muted">Oublie le mot de passe et les clés enregistrées sur cet appareil. La bibliothèque et l’historique restent. Il faudra un code d’accès ou une nouvelle invitation.</p><button id="reset-vault-settings" type="button" class="secondary danger-btn">Réinitialiser mon accès</button></div>
     <div class="install-note"><strong>Installer l'application</strong><p>Android : menu du navigateur → Installer. iPhone : Safari → Partager → Sur l'écran d'accueil.</p><button id="install" type="button" class="secondary" hidden>Installer ReelFinder</button></div>
-    <p class="app-version" aria-label="Version de ReelFinder">Version 1.7.3</p>
+    <p class="app-version" aria-label="Version de ReelFinder">Version 1.8.0</p>
   </form>
 </dialog>
+<dialog id="access-dialog" aria-label="Accès personnel ReelFinder">
+  <div class="access-brand"><span class="logo">〰</span><strong>reel<span>finder.</span></strong></div>
+  <div id="access-invite-step">
+    <h2>Bienvenue sur ReelFinder</h2>
+    <p class="small muted">Entre ton code d’invitation pour activer ton espace personnel, ou ton code propriétaire si c’est ton application.</p>
+    <form id="access-invite-form">
+      <label for="welcome-code">Code d’invitation ou propriétaire</label>
+      <div class="secret-field"><input id="welcome-code" type="password" autocomplete="off" spellcheck="false" required maxlength="1024"><button class="eye" type="button" data-eye="welcome-code" aria-label="Afficher le code" aria-pressed="false"></button></div>
+      <button class="primary" type="submit" id="activate-access">Continuer <span>→</span></button>
+    </form>
+  </div>
+  <div id="access-create-step" hidden>
+    <h2>Crée ton mot de passe</h2><p class="small muted">Il protège tes clés API uniquement sur cet appareil. Au moins 10 caractères. Il n’est pas envoyé au serveur.</p>
+    <form id="access-create-form">
+      <label for="new-password">Mot de passe</label><div class="secret-field"><input id="new-password" type="password" autocomplete="new-password" required minlength="10" maxlength="128"><button type="button" class="eye" data-eye="new-password" aria-label="Afficher le mot de passe" aria-pressed="false"></button></div>
+      <label for="confirm-password">Confirmer le mot de passe</label><div class="secret-field"><input id="confirm-password" type="password" autocomplete="new-password" required minlength="10" maxlength="128"><button type="button" class="eye" data-eye="confirm-password" aria-label="Afficher la confirmation" aria-pressed="false"></button></div>
+      <button id="create-password" class="primary" type="submit">Créer mon espace <span>→</span></button>
+      <button id="access-back" type="button" class="text-btn">Retour au code d’accès</button>
+    </form>
+  </div>
+  <div id="access-unlock-step" hidden>
+    <h2>Bon retour !</h2><p class="small muted">Déverrouille ton espace personnel.</p>
+    <form id="access-unlock-form">
+      <label for="unlock-password">Mot de passe</label><div class="secret-field"><input id="unlock-password" type="password" autocomplete="current-password" maxlength="128" required><button type="button" class="eye" data-eye="unlock-password" aria-label="Afficher le mot de passe" aria-pressed="false"></button></div>
+      <button id="unlock-access" class="primary" type="submit">Déverrouiller <span>→</span></button>
+      <button id="reset-vault-locked" class="text-btn danger-btn" type="button">Mot de passe oublié ?</button>
+    </form>
+  </div>
+  <p id="access-status" class="message" role="status" hidden></p>
+</dialog>
 <script src="./config.js"></script>
-<script src="./share.js?v=13"></script>
-<script src="./library.js?v=13"></script>
-<script src="./budget.js?v=13"></script>
-<script src="./app.js?v=13" defer></script>
+<script src="./share.js?v=14"></script>
+<script src="./library.js?v=14"></script>
+<script src="./budget.js?v=14"></script>
+<script src="./vault.js?v=14"></script>
+<script src="./app.js?v=14" defer></script>
 </body>
 </html>

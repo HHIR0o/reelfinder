@@ -50,9 +50,11 @@ d'une analyse déjà lancée. Ce n'est pas un plafond de facturation global.
 
 ## 3. Téléphone
 
-Ouvrir GitHub Pages, cliquer sur Réglages, saisir l'adresse HTTPS du service Render
-et le même code APP_ACCESS_KEY, puis Tester la connexion. Le code est conservé dans
-le stockage local de l'appareil (pas dans le dépôt). Installer sur l'écran d'accueil :
+Ouvrir GitHub Pages. Le propriétaire utilise le code APP_ACCESS_KEY existant ;
+les invités utilisent un code généré dans les réglages du propriétaire. Créer
+un mot de passe local, puis ajouter les clés personnelles si nécessaire et cliquer
+sur Tester la connexion dans Réglages. Le serveur HTTPS est fixé dans config.js.
+Le coffre de clés est chiffré sur l'appareil. Installer sur l'écran d'accueil :
 Safari → Partager → Sur l'écran d'accueil, ou Android → menu Chrome → Installer.
 
 ### Partager directement depuis Instagram (Android)
@@ -185,3 +187,45 @@ crédit et la sortie vérifiés peut compléter le résultat. Les crédits confi
 apparaissent dans la bibliothèque et dans le filtre des artistes. Le bouton
 « Vérifier Spotify » peut retenter un titre sans relancer Gemini ni Apify.
 Les résultats sans lien direct sont conservés en cache une heure, pas sept jours.
+
+### Version 1.8.0 — accès personnel et invitations
+
+- Le propriétaire utilise le code APP_ACCESS_KEY déjà configuré sur Render
+  (une chaîne aléatoire forte, à ne jamais communiquer à un invité).
+  Au premier lancement de cette version, l'ancien code enregistré localement
+  est proposé pour la migration. Après création du mot de passe, il est supprimé
+  de son ancien emplacement non chiffré.
+- Le serveur seul signe les invitations (HMAC-SHA-256, validité 48 heures).
+  Un invité reçoit un jeton limité à son espace (validité 365 jours). Il ne
+  peut pas générer d'invitations, lire les analyses d'un autre espace, ni
+  utiliser les clés Gemini/Apify configurées sur Render. Une seule analyse
+  simultanée reste autorisée pour l'ensemble du serveur gratuit.
+- Les invitations restent utilisables jusqu'à leur expiration : il n'existe
+  pas de registre persistant des codes consommés sur Render Free. Une personne
+  possédant le code peut le transférer pendant ces 48 heures. Changer
+  APP_ACCESS_KEY invalide toutes les invitations et les jetons existants.
+  Ne partager que le code d'invitation, jamais le code propriétaire.
+- Au premier accès, chacun choisit son mot de passe (10 caractères minimum).
+  Web Crypto chiffre le jeton et les clés API dans le navigateur avec AES-256-GCM,
+  PBKDF2-SHA-256 à 600 000 itérations, sel aléatoire de 16 octets, IV unique de
+  12 octets et tag d'authentification de 128 bits. Le mot de passe n'est jamais
+  enregistré ni envoyé au serveur. Les clés sont déchiffrées en mémoire le temps
+  de la session ; elles sont envoyées via HTTPS uniquement aux routes de
+  configuration et d'analyse qui en ont besoin. Le backend les utilise
+  temporairement, sans les sauvegarder, les renvoyer ou les journaliser.
+  Un rechargement exige le mot de passe. Le verrouillage manuel est disponible.
+- Chaque invité ajoute sa clé Gemini et son token Apify dans Réglages.
+  Le propriétaire peut également remplacer ses clés en local ou laisser les
+  champs vides pour utiliser ses variables Render existantes. La confirmation
+  manuelle Gemini Free reste obligatoire pour chaque clé personnalisée ;
+  elle ne peut pas empêcher une facturation si le compte Google est en réalité
+  payant. Le contrôle automatique Apify Free et son plafond de crédits reste
+  actif. Les compteurs sont séparés par espace et clé Gemini.
+- Mot de passe oublié : réinitialiser localement efface le coffre (mot de passe,
+  jeton, clés) mais conserve la bibliothèque et l'historique de cet appareil.
+  Le propriétaire entre son code existant ; l'invité utilise une invitation
+  valide. Aucun compte email ou serveur de récupération. Les bibliothèques
+  ne sont pas chiffrées par ce coffre et restent dans IndexedDB sur l'appareil.
+  Aucun accès aux bibliothèques des autres appareils, aucune synchronisation.
+- Les clés personnelles ne sont pas incluses dans les exports de bibliothèque.
+  Aucun service ou base de données supplémentaire, aucune offre payante ajoutée.

@@ -13,10 +13,11 @@ from decimal import Decimal
 from tempfile import NamedTemporaryFile
 from media import extract_media, shazam_scan
 from credits import equivalent_artists, artist_parts
+from access import current, usage_key
 
 MAX_VIDEO = 20 * 1024 * 1024
 SOURCES = {"description", "texte", "parole", "audio", "metadata", "shazam", "pochette"}
-APP_VERSION = "1.7.3"
+APP_VERSION = "1.8.0"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 GEMINI_USAGE=[]
 USAGE_LOCK=threading.Lock()
@@ -45,9 +46,10 @@ def gemini_usage():
     with USAGE_LOCK:
         now=time.time()
         GEMINI_USAGE[:]=[entry for entry in GEMINI_USAGE if now-entry["time"]<86400]
-        return {"requests":len(GEMINI_USAGE),"tokens":sum(e.get("tokens",0) for e in GEMINI_USAGE),
-                "responses":sum(e.get("success",False) for e in GEMINI_USAGE),
-                "limited":any(e.get("limited",False) for e in GEMINI_USAGE)}
+        entries=[e for e in GEMINI_USAGE if e.get("scope")==usage_key()]
+        return {"requests":len(entries),"tokens":sum(e.get("tokens",0) for e in entries),
+                "responses":sum(e.get("success",False) for e in entries),
+                "limited":any(e.get("limited",False) for e in entries)}
 
 def reel_url(value, *, resolve=True):
     p = urlsplit(value.strip())
@@ -336,7 +338,7 @@ def embedded_caption(url):
 
 def apify_free_status():
     """Read-only billing checks. Refuse unknown or paid plans, even if a token is present."""
-    token = os.getenv("APIFY_TOKEN")
+    token = current().apify
     if not token:
         return {"allowed":False,"reason":"Token Apify manquant."}
     headers = {"Authorization":"Bearer "+token}
@@ -362,7 +364,7 @@ def actor_run(url, mode, limit):
     credit = apify_free_status()
     if not credit["allowed"]:
         raise ProviderPause("apify",credit["reason"],credit)
-    token = os.environ["APIFY_TOKEN"]
+    token = current().apify
     endpoint = "https://api.apify.com/v2/actors/apify~instagram-scraper/run-sync-get-dataset-items?"
     query = urlencode({"timeout": 90, "maxItems": limit, "maxTotalChargeUsd": "0.15"})
     items = request_json(endpoint + query, {"directUrls": [url], "resultsType": mode, "resultsLimit": limit},
@@ -448,7 +450,7 @@ SCHEMA = {"type":"object","properties":{"coverage":{"type":"string","enum":["com
 def gemini_analyze(data, video=None, *, audio=None, frames=()):
     from google import genai
     from google.genai import types
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options=types.HttpOptions(timeout=90000,
+    client = genai.Client(api_key=current().gemini, http_options=types.HttpOptions(timeout=90000,
         retry_options=types.HttpRetryOptions(attempts=1)))
     uploaded = None
     path = None
@@ -476,7 +478,7 @@ def gemini_analyze(data, video=None, *, audio=None, frames=()):
             for seconds, image in frames:
                 parts.append(types.Part.from_text(text=f"Image échantillonnée vers {seconds:.0f} secondes."))
                 parts.append(types.Part.from_bytes(data=image, mime_type="image/jpeg"))
-        entry={"time":time.time(),"tokens":0,"success":False}
+        entry={"time":time.time(),"tokens":0,"success":False,"scope":usage_key()}
         with USAGE_LOCK:
             GEMINI_USAGE.append(entry)
         try:
@@ -639,7 +641,7 @@ def analyze(url, manual_description, manual_video, progress, inspect=None, *, mo
     details = {"description":"", "description_fournie":manual_description.strip()[:16000], "audio_instagram":None}
     warnings, tracks, albums, row = [], [], [], {}
     pause=None
-    enabled = os.getenv("ENABLE_APIFY", "").lower() == "true" and bool(os.getenv("APIFY_TOKEN"))
+    enabled = os.getenv("ENABLE_APIFY", "").lower() == "true" and bool(current().apify)
     progress("Recherche du titre audio et de la description Instagram", sources)
     if initial:
         details=dict(initial["details"])

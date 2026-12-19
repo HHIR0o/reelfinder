@@ -4,6 +4,8 @@ import time
 import threading
 import asyncio
 import base64
+from typing import Annotated
+from access import authorize, redeem, issue, credentials, provider_scope, OWNER
 from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,7 +18,7 @@ from pydantic import BaseModel
 app = FastAPI(title="ReelFinder", docs_url=None, redoc_url=None, openapi_url=None)
 origins = [s.strip() for s in os.getenv("FRONTEND_ORIGINS", "https://hhir0o.github.io").split(",") if s.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST"],
-                   allow_headers=["Authorization", "Content-Type"])
+                   allow_headers=["Authorization", "Content-Type", "X-RF-Gemini-Key", "X-RF-Apify-Token", "X-RF-Gemini-Free"])
 jobs = {}
 lock = threading.Lock()
 executor = ThreadPoolExecutor(max_workers=1)
@@ -34,15 +36,47 @@ async def limit_upload(request, call_next):
                 return JSONResponse({"detail":"Fichier trop volumineux (20 Mo maximum)."}, status_code=413)
         except ValueError:
             return JSONResponse({"detail":"Taille de requête invalide."}, status_code=400)
-    return await call_next(request)
+    response=await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"]="no-store, private"
+    return response
 
-def authorize(authorization):
-    expected = os.getenv("APP_ACCESS_KEY", "")
-    if not expected or len(expected) < 16:
-        raise HTTPException(503, "Configure APP_ACCESS_KEY (16 caractères minimum) sur Render.")
-    supplied = (authorization or "").removeprefix("Bearer ")
-    if not secrets.compare_digest(supplied, expected):
-        raise HTTPException(401, "Code d'accès incorrect. Vérifie les réglages.")
+GeminiHeader = Annotated[str, Header(alias="X-RF-Gemini-Key")]
+ApifyHeader = Annotated[str, Header(alias="X-RF-Apify-Token")]
+FreeHeader = Annotated[str, Header(alias="X-RF-Gemini-Free")]
+
+
+class AccessRequest(BaseModel):
+    code: str
+
+
+@app.post("/api/access")
+def access(body: AccessRequest):
+    if len(body.code)>1024:
+        raise HTTPException(400,"Code invalide.")
+    return redeem(body.code.strip())
+
+
+@app.get("/api/access/me")
+def access_me(authorization: str = Header(default="")):
+    subject=authorize(authorization)
+    return {"role":"owner" if subject==OWNER else "guest"}
+
+
+@app.post("/api/invitations")
+def create_invitation(authorization: str = Header(default="")):
+    if authorize(authorization)!=OWNER:
+        raise HTTPException(403,"Seul le propriétaire peut créer des invitations.")
+    code,expiry=issue("invite")
+    return {"code":code,"expires":expiry}
+
+
+def require_gemini(creds):
+    if not creds.gemini:
+        raise HTTPException(503,"Ajoute ta clé Gemini dans les réglages.")
+    if not creds.gemini_free:
+        raise HTTPException(503,"Mode zéro frais : confirme que ton projet Gemini est Free, sans facturation.")
+
 
 @app.get("/")
 @app.get("/health")
@@ -50,14 +84,18 @@ def health():
     return {"status": "ok", "service": "ReelFinder", "analysis": "smart-v2", "version": APP_VERSION}
 
 @app.get("/api/config")
-def config(authorization: str = Header(default="")):
-    authorize(authorization)
-    enabled = os.getenv("ENABLE_APIFY", "").lower() == "true" and bool(os.getenv("APIFY_TOKEN"))
-    return {"gemini": bool(os.getenv("GEMINI_API_KEY")), "model": GEMINI_MODEL,
-            "gemini_free_confirmed": os.getenv("GEMINI_FREE_CONFIRMED","").lower()=="true",
-            "instagram": enabled, "version":APP_VERSION, "shazamio":True,
-            "gemini_usage":gemini_usage(),"analysis_count_24h":sum(time.time()-t<86400 for t in starts),
-            "apify_free": apify_free_status() if enabled else {"allowed":False,"reason":"Collecte désactivée."}}
+def config(authorization: str = Header(default=""), gemini: GeminiHeader="", apify: ApifyHeader="", free: FreeHeader=""):
+    subject=authorize(authorization)
+    creds=credentials(subject,gemini,apify,free)
+    with provider_scope(creds):
+        enabled = os.getenv("ENABLE_APIFY", "").lower() == "true" and bool(creds.apify)
+        with lock:
+            count=sum(time.time()-t<86400 for owner,t in starts if owner==subject)
+        return {"gemini":bool(creds.gemini), "model":GEMINI_MODEL, "gemini_free_confirmed":creds.gemini_free,
+                "instagram":enabled,"version":APP_VERSION,"shazamio":True,"role":"owner" if subject==OWNER else "guest",
+                "gemini_usage":gemini_usage(),"analysis_count_24h":count,
+                "apify_free":apify_free_status() if enabled else {"allowed":False,"reason":"Token Apify manquant ou collecte désactivée."}}
+
 
 def prune_jobs(now):
     """Keep only two private continuation videos, at most 30 minutes per completed job."""
@@ -79,7 +117,12 @@ def prune_jobs(now):
     for j in inspected[MAX_INSPECTIONS:]:
         j.pop("inspection",None)
 
-def worker(id_, url=None, description="", video=None, state=None, mode="smart"):
+def worker(id_, url=None, description="", video=None, state=None, mode="smart", creds=None):
+    # Scope is reset even on failure; executor threads are reused.
+    with provider_scope(creds or credentials(OWNER)):
+        return _worker(id_,url,description,video,state,mode)
+
+def _worker(id_, url=None, description="", video=None, state=None, mode="smart"):
     def progress(stage, sources):
         with lock:
             jobs[id_].update(stage=stage, sources=dict(sources))
@@ -142,14 +185,15 @@ def worker(id_, url=None, description="", video=None, state=None, mode="smart"):
 @app.post("/api/jobs", status_code=202)
 async def start(url: str = Form(default=""),
                 video: UploadFile | None = File(default=None), authorization: str = Header(default=""),
-                description: str = Form(default=""), mode: str = Form(default="smart")):
-    authorize(authorization)
+                description: str = Form(default=""), mode: str = Form(default="smart"),
+                gemini: GeminiHeader="", apify: ApifyHeader="", free: FreeHeader=""):
+    subject=authorize(authorization)
+    creds=credentials(subject,gemini,apify,free)
     if mode not in ("quick","smart","deep"):
         raise HTTPException(400,"Mode d'analyse invalide.")
-    if not os.getenv("GEMINI_API_KEY"):
-        raise HTTPException(503, "La clé GEMINI_API_KEY n'est pas encore configurée sur Render.")
-    if os.getenv("GEMINI_FREE_CONFIRMED","").lower() != "true":
-        raise HTTPException(503, "Mode zéro frais : confirme l'offre Free de Gemini avant de configurer GEMINI_FREE_CONFIRMED=true sur Render.")
+    require_gemini(creds)
+    if url.strip() and not creds.apify and not video and not description.strip():
+        raise HTTPException(503,"Ajoute ton token Apify dans les réglages pour analyser un lien Instagram.")
     try:
         canonical = await asyncio.to_thread(reel_url,url) if url.strip() else ""
     except ValueError as exc:
@@ -174,24 +218,24 @@ async def start(url: str = Form(default=""),
     with lock:
         now = time.time()
         prune_jobs(now)
-        starts[:] = [t for t in starts if now - t < 86400]
+        starts[:] = [(owner,t) for owner,t in starts if now - t < 86400]
         if any(j["status"] == "running" for j in jobs.values()):
             raise HTTPException(409, "Une analyse est déjà en cours.")
         id_ = secrets.token_urlsafe(24)
-        jobs[id_] = {"status":"running", "stage":"Démarrage", "sources":{}, "created":now, "url":canonical,"mode":mode}
-        starts.append(now)
-    executor.submit(worker, id_, canonical, description, media, mode=mode)
+        jobs[id_] = {"status":"running", "stage":"Démarrage", "sources":{}, "created":now, "url":canonical,"mode":mode,"owner":subject}
+        starts.append((subject,now))
+    executor.submit(worker, id_, canonical, description, media, mode=mode, creds=creds)
     return {"id": id_, "url": canonical}
 
 @app.post("/api/jobs/{job_id}/continue", status_code=202)
-def continue_job(job_id: str, authorization: str = Header(default="")):
-    authorize(authorization)
-    if os.getenv("GEMINI_FREE_CONFIRMED","").lower() != "true" or not os.getenv("GEMINI_API_KEY"):
-        raise HTTPException(503,"Mode zéro frais : vérifie la configuration gratuite de Gemini.")
+def continue_job(job_id: str, authorization: str = Header(default=""), gemini: GeminiHeader="", apify: ApifyHeader="", free: FreeHeader=""):
+    subject=authorize(authorization)
+    creds=credentials(subject,gemini,apify,free)
+    require_gemini(creds)
     with lock:
         prune_jobs(time.time())
         job = jobs.get(job_id)
-        if not job or not job.get("resume"):
+        if not job or job.get("owner",OWNER)!=subject or not job.get("resume"):
             raise HTTPException(404,"Analyse complémentaire expirée ou indisponible. Relance le Reel si nécessaire.")
         if any(j["status"] == "running" for j in jobs.values()):
             raise HTTPException(409,"Une analyse est déjà en cours.")
@@ -200,7 +244,7 @@ def continue_job(job_id: str, authorization: str = Header(default="")):
         job["result"].update(can_continue=False,remaining=[])
         job.update(status="running",stage="Analyse complémentaire",sources=dict(state["sources"]),created=time.time())
         url = job["url"]
-    executor.submit(worker,job_id,state=state)
+    executor.submit(worker,job_id,state=state,creds=creds)
     return {"id":job_id,"url":url}
 
 
@@ -225,21 +269,21 @@ def verify_catalogue(batch: CatalogBatch, authorization: str = Header(default=""
 
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str, authorization: str = Header(default="")):
-    authorize(authorization)
+    subject=authorize(authorization)
     with lock:
         prune_jobs(time.time())
-        if job_id not in jobs:
+        if job_id not in jobs or jobs[job_id].get("owner",OWNER)!=subject:
             raise HTTPException(404, "Analyse expirée ou serveur redémarré. Relance le Reel.")
-        return {k:v for k,v in jobs[job_id].items() if k not in ("created","resume","expires","inspection","inspection_until")}
+        return {k:v for k,v in jobs[job_id].items() if k not in ("created","resume","expires","inspection","inspection_until","owner")}
 
 
 @app.get("/api/jobs/{job_id}/inspection")
 def get_inspection(job_id: str, authorization: str = Header(default="")):
-    authorize(authorization)
+    subject=authorize(authorization)
     with lock:
         prune_jobs(time.time())
         job=jobs.get(job_id)
-        if not job or not job.get("inspection"):
+        if not job or job.get("owner",OWNER)!=subject or not job.get("inspection"):
             raise HTTPException(404,"Aperçu expiré ou indisponible. Relance le Reel pour le recréer.")
         inspection=dict(job["inspection"])
         frame_data=dict(inspection.get("frames",{}))

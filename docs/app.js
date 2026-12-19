@@ -7,7 +7,8 @@ let analysisStarts=[],queuePauseReason="";
 const dailyLimit=()=>ReelBudget.limit(localStorage.getItem("rf-daily-limit"));
 const MODES={quick:"Rapide",smart:"Intelligent",deep:"Approfondi"};
 const DEFAULT_BACKEND = window.REEL_CONFIG?.backend || "";
-const settings = () => ({ backend: localStorage.getItem("rf-backend") || DEFAULT_BACKEND, code: localStorage.getItem("rf-code") || "" });
+let vaultSession=null, pendingAccess=null, unlockedOnce=false;
+const settings=()=>({backend:DEFAULT_BACKEND,code:vaultSession?.data.token||"",gemini:vaultSession?.data.gemini||"",apify:vaultSession?.data.apify||"",free:!!vaultSession?.data.free,role:vaultSession?.data.role||""});
 const SOURCE_NAMES = {metadata:"Audio Instagram",description:"Description",fingerprint:"ShazamIO",sample:"Images / parole",video:"Vidéo complète",catalog:"Catalogue musical"};
 const SOURCE_LABELS = {description:"description",texte:"texte à l'écran",parole:"paroles du présentateur",audio:"son",commentaire:"ancienne source",metadata:"audio crédité sur Instagram",shazam:"empreinte ShazamIO",pochette:"pochette d’album"};
 const create = (tag, cls, value) => {const e=document.createElement(tag);if(cls)e.className=cls;if(value!==undefined)e.textContent=value;return e;};
@@ -325,21 +326,137 @@ function renderCredits(){
   const budget=ReelBudget.check(analysisStarts,dailyLimit());
   $("daily-count").textContent=budget.count+" / "+(budget.limit||"illimité");
 }
-function showSettings(){const s=settings();$("backend-url").value=s.backend;$("access-code").value=s.code;$("daily-limit").value=String(dailyLimit());message($("config-status"),"");renderCredits();$("settings").showModal();}
-$("settings-open").onclick=showSettings;$("settings-close").onclick=()=>$("settings").close();
-function saveSettings(){
-  const endpoint=validBackend($("backend-url").value.trim()),max=Number($("daily-limit").value);
-  if(!Number.isSafeInteger(max)||max<0)throw Error("La limite doit être un nombre entier positif ou 0 pour illimité.");
-  localStorage.setItem("rf-backend",endpoint);localStorage.setItem("rf-code",$("access-code").value.trim());localStorage.setItem("rf-daily-limit",String(max));renderCredits();return {backend:endpoint,code:$("access-code").value.trim()};
+const EYE_OPEN='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="2.5"/></svg>';
+const EYE_CLOSED='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18M10 6.2C17.3 5.2 22 12 22 12a18 18 0 0 1-3.2 3.5M6.2 7.3C3.5 9.2 2 12 2 12s3.5 6 10 6c1.3 0 2.5-.3 3.6-.7"/></svg>';
+function hideSecrets(){
+  document.querySelectorAll("[data-eye]").forEach(b=>{const el=$(b.dataset.eye);el.type="password";b.innerHTML=EYE_OPEN;b.setAttribute("aria-pressed","false");if(b.dataset.originalLabel)b.setAttribute("aria-label",b.dataset.originalLabel);});
 }
-async function req(path,options={},s=settings()){
-  const backend=validBackend(s.backend);const response=await fetch(backend+path,{...options,headers:{Authorization:"Bearer "+s.code,...options.headers},cache:"no-store",signal:AbortSignal.timeout(120000)});
+document.querySelectorAll("[data-eye]").forEach(b=>{b.innerHTML=EYE_OPEN;b.dataset.originalLabel=b.getAttribute("aria-label");b.onclick=()=>{const el=$(b.dataset.eye),show=el.type==="password";el.type=show?"text":"password";b.innerHTML=show?EYE_CLOSED:EYE_OPEN;b.setAttribute("aria-pressed",String(show));b.setAttribute("aria-label",show?b.dataset.originalLabel.replace("Afficher","Masquer"):b.dataset.originalLabel);};});
+function gateStep(step){
+  for(const name of ["invite","create","unlock"])$("access-"+name+"-step").hidden=name!==step;
+  message($("access-status"),"");hideSecrets();
+}
+function showGate(){
+  const shell=document.querySelector(".shell");
+  shell.inert=true;
+  const stored=localStorage.getItem(ReelVault.STORE);
+  gateStep(stored?"unlock":"invite");
+  if(!stored){
+    // Migration from the owner's previous installation. Only reuse the legacy
+    // code for the known server; remove it from plaintext storage on activation.
+    const previous=localStorage.getItem("rf-backend");
+    $("welcome-code").value=(!previous||previous===DEFAULT_BACKEND)?localStorage.getItem("rf-code")||"":"";
+  }
+  $("unlock-password").value="";$("new-password").value="";$("confirm-password").value="";
+  if(!$("access-dialog").open)$("access-dialog").showModal();
+}
+$("access-dialog").addEventListener("cancel",e=>e.preventDefault());
+async function requestRaw(path,options={},s=settings()){
+  const backend=validBackend(DEFAULT_BACKEND);
+  if(s.backend!==backend)throw Error("Adresse du serveur non autorisée.");
+  const headers={...options.headers};
+  if(s.code)headers.Authorization="Bearer "+s.code;
+  // Do not send API secrets on unrelated reads, invitation creation or jobs polling.
+  if(path==="/api/config"||path==="/api/jobs"||/^\/api\/jobs\/[^/]+\/continue$/.test(path)){
+    if(s.gemini){headers["X-RF-Gemini-Key"]=s.gemini;headers["X-RF-Gemini-Free"]=s.free?"true":"false";}
+    if(s.apify)headers["X-RF-Apify-Token"]=s.apify;
+  }
+  const response=await fetch(backend+path,{...options,headers,cache:"no-store",redirect:"error",signal:AbortSignal.timeout(120000)});
   let data;try{data=await response.json();}catch{throw Error("Le serveur Render démarre ou est indisponible. Réessaie dans une minute.");}
   if(!response.ok)throw Object.assign(Error(typeof data.detail==="string"?data.detail:"Requête refusée."),{status:response.status});
   return data;
 }
-$("settings-form").onsubmit=e=>{e.preventDefault();try{saveSettings();$("settings").close();}catch(err){message($("config-status"),err.message,true);}};
-$("check-server").onclick=async()=>{const el=$("config-status"),btn=$("check-server");btn.disabled=true;message(el,"Connexion… Render peut prendre une minute pour se réveiller.");try{const s=saveSettings(),r=await req("/api/config",{},s);lastCredits={apify_free:r.apify_free,gemini_usage:r.gemini_usage,checked:Date.now()};renderCredits();await persist();message(el,"Serveur connecté.\nGemini : "+(r.gemini?"configuré ("+r.model+")":"clé manquante")+"\nOffre Gemini gratuite : "+(r.gemini_free_confirmed?"confirmée manuellement":"non confirmée, analyse bloquée")+"\nApify : "+(r.apify_free?.reason||"offre non vérifiée")+(typeof r.apify_free?.remaining==="number"?" Crédit restant : "+r.apify_free.remaining+" $":""));}catch(err){message(el,err.message,true);}finally{btn.disabled=false;}};
+async function req(path,options={},s=settings()){
+  if(!s.code)throw Object.assign(Error("Déverrouille ton espace personnel."),{status:401});
+  return requestRaw(path,options,s);
+}
+async function unlockApp(){
+  $("access-dialog").close();document.querySelector(".shell").inert=false;hideSecrets();
+  for(const id of ["welcome-code","unlock-password","new-password","confirm-password"])$(id).value="";
+  if(!unlockedOnce){unlockedOnce=true;await resumeAfterUnlock();}
+  else runQueue();
+}
+$("access-invite-form").onsubmit=async e=>{
+  e.preventDefault();const btn=$("activate-access");if(btn.disabled)return;btn.disabled=true;message($("access-status"),"Vérification du code…");
+  try{
+    const code=$("welcome-code").value.trim();
+    const r=await requestRaw("/api/access",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code})},{backend:DEFAULT_BACKEND,code:""});
+    if(!["owner","guest"].includes(r.role)||typeof r.token!=="string")throw Error("Accès non reconnu. Attends la mise à jour du serveur.");
+    pendingAccess={role:r.role,token:r.token,gemini:"",apify:"",free:false};
+    $("welcome-code").value="";gateStep("create");$("new-password").focus();
+  }catch(err){message($("access-status"),err.message,true);}finally{btn.disabled=false;}
+};
+$("access-back").onclick=()=>{pendingAccess=null;$("new-password").value="";$("confirm-password").value="";gateStep("invite");};
+$("access-create-form").onsubmit=async e=>{
+  e.preventDefault();const btn=$("create-password");if(btn.disabled)return;btn.disabled=true;
+  try{
+    if(!pendingAccess)throw Error("Valide d’abord ton code.");
+    const password=$("new-password").value;
+    if(password!==$("confirm-password").value)throw Error("Les mots de passe ne correspondent pas.");
+    message($("access-status"),"Chiffrement de ton espace…");
+    const {session,record}=await ReelVault.create(password,pendingAccess);
+    localStorage.setItem(ReelVault.STORE,JSON.stringify(record));localStorage.removeItem("rf-code");localStorage.removeItem("rf-backend");
+    vaultSession=session;pendingAccess=null;
+    const guest=session.data.role==="guest";await unlockApp();
+    if(guest&&!busy)showSettings();
+  }catch(err){message($("access-status"),err.message,true);}finally{btn.disabled=false;}
+};
+$("access-unlock-form").onsubmit=async e=>{
+  e.preventDefault();const btn=$("unlock-access");if(btn.disabled)return;btn.disabled=true;message($("access-status"),"Déverrouillage…");
+  try{
+    const session=await ReelVault.open($("unlock-password").value,JSON.parse(localStorage.getItem(ReelVault.STORE)));
+    vaultSession=session;localStorage.removeItem("rf-code");localStorage.removeItem("rf-backend");await unlockApp();
+  }catch(err){message($("access-status"),err.message,true);}finally{btn.disabled=false;}
+};
+function clearSettingsSecrets(){
+  $("gemini-key").value="";$("apify-key").value="";$("invite-code").value="";$("invite-result").hidden=true;hideSecrets();
+}
+function lockApp(){
+  if(busy||catalogBusy){message($("config-status"),"Attends la fin de l’analyse ou de la vérification.",true);return;}
+  vaultSession=null;pendingAccess=null;
+  if($("settings").open)$("settings").close();clearSettingsSecrets();showGate();
+}
+$("lock-vault").onclick=lockApp;
+async function resetVault(){
+  if(busy||catalogBusy||$("unlock-access").disabled||$("create-password").disabled)return;
+  if(!confirm("Réinitialiser l’accès sur cet appareil ? Le mot de passe, les clés API et le code d’accès seront oubliés. Ta bibliothèque et ton historique resteront. Il faudra une nouvelle invitation ou le code propriétaire."))return;
+  localStorage.removeItem(ReelVault.STORE);localStorage.removeItem("rf-code");localStorage.removeItem("rf-backend");localStorage.removeItem("rf-job");
+  vaultSession=null;pendingAccess=null;lastCredits=null;
+  queue.forEach(q=>{if(["starting","active"].includes(q.status)){q.status="uncertain";q.error="Accès réinitialisé ; vérifie avant de relancer.";}});
+  if(queue.length)pauseQueue("Accès réinitialisé. Vérifie la file avant de la reprendre.");
+  if(db)await persist();clearSettingsSecrets();if($("settings").open)$("settings").close();showGate();
+}
+$("reset-vault-locked").onclick=resetVault;$("reset-vault-settings").onclick=resetVault;
+function showSettings(){
+  if(!vaultSession){showGate();return;}
+  const s=settings();
+  $("account-role").textContent=s.role==="owner"?"Propriétaire":"Invité";
+  $("invite-panel").hidden=s.role!=="owner";
+  $("keys-note").textContent=s.role==="owner"?"Laisse les champs vides pour utiliser tes clés déjà configurées sur Render, ou ajoute tes propres clés pour les remplacer.":"Ajoute tes propres clés gratuites Gemini et Apify. Les clés du propriétaire ne sont jamais utilisées par un invité.";
+  $("gemini-key").value=s.gemini;$("apify-key").value=s.apify;$("gemini-free").checked=s.free;$("daily-limit").value=String(dailyLimit());
+  hideSecrets();message($("config-status"),"");renderCredits();$("settings").showModal();
+}
+$("settings-open").onclick=showSettings;$("settings-close").onclick=()=>$("settings").close();
+$("settings").addEventListener("close",clearSettingsSecrets);
+$("gemini-key").addEventListener("input",()=>$("gemini-free").checked=false);
+async function saveSettings(){
+  if(!vaultSession)throw Error("Déverrouille ton espace.");
+  if(busy||catalogBusy)throw Error("Attends la fin de l’analyse ou de la vérification.");
+  const max=Number($("daily-limit").value);
+  if(!Number.isSafeInteger(max)||max<0)throw Error("La limite doit être un nombre entier positif ou 0 pour illimité.");
+  const gemini=$("gemini-key").value.trim(),apify=$("apify-key").value.trim(),free=$("gemini-free").checked;
+  if(gemini&&!free)throw Error("Confirme que ton projet Gemini est gratuit et sans facturation.");
+  for(const value of [gemini,apify])if(value&&!/^[!-~]{1,512}$/.test(value))throw Error("Format de clé API invalide.");
+  const session=vaultSession,data={...session.data,gemini,apify,free};
+  const changed=gemini!==session.data.gemini||apify!==session.data.apify;
+  const encrypted=await ReelVault.seal(session,data);if(vaultSession!==session)throw Error("Espace verrouillé.");localStorage.setItem(ReelVault.STORE,JSON.stringify(encrypted));
+  session.data=data;localStorage.setItem("rf-daily-limit",String(max));if(changed){lastCredits=null;await persist();}
+  renderCredits();return settings();
+}
+$("settings-form").onsubmit=async e=>{e.preventDefault();try{await saveSettings();$("settings").close();}catch(err){message($("config-status"),err.message,true);}};
+$("check-server").onclick=async()=>{const el=$("config-status"),btn=$("check-server");btn.disabled=true;message(el,"Connexion… Render peut prendre une minute pour se réveiller.");try{const s=await saveSettings(),session=vaultSession,r=await req("/api/config",{},s);if(vaultSession!==session)return;lastCredits={apify_free:r.apify_free,gemini_usage:r.gemini_usage,checked:Date.now()};renderCredits();await persist();message(el,"Serveur connecté.\nGemini : "+(r.gemini?"configuré ("+r.model+")":"clé manquante")+"\nOffre Gemini gratuite : "+(r.gemini_free_confirmed?"confirmée manuellement":"non confirmée, analyse bloquée")+"\nApify : "+(r.apify_free?.reason||"offre non vérifiée")+(typeof r.apify_free?.remaining==="number"?" Crédit restant : "+r.apify_free.remaining+" $":""));}catch(err){message(el,err.message,true);}finally{btn.disabled=false;}};
+$("create-invite").onclick=async()=>{const btn=$("create-invite");if(settings().role!=="owner"||btn.disabled)return;btn.disabled=true;const session=vaultSession;message($("config-status"),"Création du code…");try{const r=await req("/api/invitations",{method:"POST"});if(vaultSession!==session||!$("settings").open)return;$("invite-code").value=r.code;$("invite-expiry").textContent="Valable jusqu’au "+new Date(r.expires*1000).toLocaleString("fr-BE")+". Le code peut être utilisé jusqu’à cette date.";$("invite-result").hidden=false;message($("config-status"),"Invitation créée. Partage ce code, jamais ton code propriétaire.");}catch(err){message($("config-status"),err.message,true);}finally{btn.disabled=false;}};
+$("copy-invite").onclick=async()=>{try{await navigator.clipboard.writeText($("invite-code").value);message($("config-status"),"Code copié.");}catch{$("invite-code").select();message($("config-status"),"Sélectionne le code et copie-le manuellement.");}};
 $("clear-cache").onclick=async()=>{analysisCache=[];await persist();renderCredits();message($("config-status"),"Cache des analyses vidé. Bibliothèque et historique conservés.");};
 $("paste").onclick=async()=>{try{$("reel-url").value=(await navigator.clipboard.readText()).trim();}catch{message($("form-message"),"Appuie longuement sur le champ pour coller.");$("reel-url").focus();}};
 function setBusy(on){busy=on;$("analyse-button").firstElementChild.textContent=on?"Ajouter à la file d'attente":"Analyser le Reel";$("progress").hidden=!on;renderQueue();}
@@ -389,7 +506,7 @@ function applyQuotaPause(pause,usage){
 }
 $("queue-play").onclick=async()=>{queuePaused=!queuePaused;queuePauseReason=queuePaused?"File mise en pause manuellement.":"";await persist();renderQueue();if(!queuePaused)runQueue();};
 async function runQueue(){
-  if(busy||catalogBusy||queuePaused)return;
+  if(!vaultSession||busy||catalogBusy||queuePaused)return;
   const item=queue.find(q=>q.status==="pending");
   if(!item)return;
   setBusy(true);let completed=false,reservation=null,accepted=false;
@@ -414,6 +531,8 @@ async function runQueue(){
     if(reservation&&!accepted&&[400,401,403,404,409,413,422,429,503].includes(err.status))analysisStarts=analysisStarts.filter(e=>e.id!==reservation.id);
     if(err.quotaPause||err.status===429){
       item.status="pending";item.error=err.message;delete item.jobId;applyQuotaPause(err.quotaPause||{reason:err.message},err.geminiUsage);
+    }else if(err.status===409&&!accepted){
+      item.status="pending";item.error="Le serveur est occupé. Reprends la file quand il est disponible.";pauseQueue(item.error);
     }else{
       item.status="failed";item.error=err.message;pauseQueue(err.message);
       if(!err.status&&reservation){item.status="uncertain";item.error="Connexion interrompue ; vérifie avant de relancer.";}
@@ -479,7 +598,8 @@ $("analysis-form").onsubmit=async e=>{
       $("reel-url").value="";$("force-analysis").checked=false;
       message($("form-message"),"Analyse restaurée du cache, sans quota consommé.");return;
     }
-    const s=settings();if(!s.backend||!s.code){showSettings();throw Error("Renseigne ton serveur et le code d’accès dans les réglages.");}
+    const s=settings();if(!s.code){showGate();throw Error("Déverrouille ton espace.");}
+    if(s.role==="guest"&&(!s.gemini||!s.free||url&&!s.apify&&!video&&!description)){showSettings();throw Error("Ajoute tes clés API personnelles et confirme l’offre gratuite Gemini.");}
     if(queue.length>=8)throw Error("La file d'attente est pleine (8 Reels maximum).");
     if(url&&queue.some(q=>q.url===url&&q.mode===mode&&!["failed","uncertain"].includes(q.status)))throw Error("Ce Reel est déjà dans la file d'attente.");
     if(video&&queue.some(q=>q.video))throw Error("Une vidéo importée est déjà en attente.");
@@ -495,8 +615,11 @@ $("import-file").onchange=async e=>{try{const f=e.target.files[0];if(!f)return;i
 window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();installEvent=e;$("install").hidden=false;});
 $("install").onclick=async()=>{if(installEvent){await installEvent.prompt();installEvent=null;$("install").hidden=true;}};
 if("serviceWorker"in navigator)navigator.serviceWorker.register("./sw.js").catch(()=>{});
-(async()=>{try{await load();renderRecent();renderLibrary();renderCredits();renderQueue();const mode=localStorage.getItem("rf-mode");if(MODES[mode])$("analysis-mode").value=mode;}catch{message($("form-message"),"Stockage local indisponible. Vérifie les réglages du navigateur.",true);}
- receiveSharedLink();
+async function boot(){
+  try{await load();renderRecent();renderLibrary();renderCredits();renderQueue();const mode=localStorage.getItem("rf-mode");if(MODES[mode])$("analysis-mode").value=mode;}catch{message($("form-message"),"Stockage local indisponible. Vérifie les réglages du navigateur.",true);}
+  receiveSharedLink();showGate();
+}
+async function resumeAfterUnlock(){
  const pending=localStorage.getItem("rf-job");
  if(pending){let item;try{const j=JSON.parse(pending);item=queue.find(q=>q.id===j.queueId);await poll(j.id,j.url,item);if(item)queue=queue.filter(q=>q!==item);}catch(e){
    if(e.quotaPause||e.status===429){if(item){item.status="pending";item.error=e.message;delete item.jobId;}applyQuotaPause(e.quotaPause||{reason:e.message},e.geminiUsage);}
@@ -504,4 +627,5 @@ if("serviceWorker"in navigator)navigator.serviceWorker.register("./sw.js").catch
    message($("form-message"),e.message,true);
  }finally{localStorage.removeItem("rf-job");setBusy(false);}}
  queue.forEach(q=>{if(["starting","active"].includes(q.status)){q.status="uncertain";q.error="Analyse interrompue. Relance seulement si nécessaire.";pauseQueue(q.error);}});
- if(db)await persist();renderQueue();runQueue();})();
+ if(db)await persist();renderQueue();runQueue();}
+boot();
