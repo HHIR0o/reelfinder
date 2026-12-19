@@ -6,10 +6,10 @@
 <meta name="theme-color" content="#141613">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="description" content="Retrouve les musiques présentées dans tes Reels.">
-<link rel="manifest" href="./manifest.webmanifest?v=5">
+<link rel="manifest" href="./manifest.webmanifest?v=6">
 <link rel="apple-touch-icon" href="./icon-192.png">
 <link rel="icon" href="./icon-192.png">
-<link rel="stylesheet" href="./style.css">
+<link rel="stylesheet" href="./style.css?v=6">
 <title>ReelFinder</title>
 </head>
 <body>
@@ -23,7 +23,7 @@
       <div class="intro">
         <div class="eyebrow"><span class="tiny-wave">〰</span> TES DÉCOUVERTES MUSICALES</div>
         <h1>De Reel<br>en <em>musique.</em></h1>
-        <p>Colle un Reel Instagram. Retrouve les titres, même ceux cachés dans les commentaires.</p>
+        <p>Colle un Reel Instagram. Retrouve les titres, même ceux présentés dans la vidéo.</p>
       </div>
       <form id="analysis-form" class="panel input-panel">
         <label for="reel-url">Lien du Reel</label>
@@ -32,12 +32,12 @@
           <input id="reel-url" type="url" inputmode="url" autocomplete="off" placeholder="instagram.com/reel/…" spellcheck="false">
           <button type="button" class="text-btn" id="paste">Coller</button>
         </div>
-        <details id="manual"><summary>Importer une vidéo ou des commentaires</summary>
+        <details id="manual"><summary>Importer une vidéo ou une description</summary>
           <div class="manual-fields">
             <label for="video">Vidéo MP4 / MOV · 20 Mo max.</label>
             <input id="video" type="file" accept="video/mp4,video/quicktime,.mp4,.mov">
-            <label for="comments">Commentaires ou description copiés</label>
-            <textarea id="comments" maxlength="16000" rows="4" placeholder="Colle le texte ici…"></textarea>
+            <label for="description">Description originale du Reel (facultative)</label>
+            <textarea id="description" maxlength="16000" rows="4" placeholder="Colle la description ici."></textarea>
           </div>
         </details>
         <button id="analyse-button" type="submit" class="primary"><span>Analyser le Reel</span><span aria-hidden="true">→</span></button>
@@ -83,10 +83,11 @@
     <p id="config-status" class="message" role="status" hidden></p>
     <button class="primary" type="submit">Enregistrer <span>→</span></button>
     <div class="install-note"><strong>Installer l'application</strong><p>Android : menu du navigateur → Installer. iPhone : Safari → Partager → Sur l'écran d'accueil.</p><button id="install" type="button" class="secondary" hidden>Installer ReelFinder</button></div>
+    <p class="app-version" aria-label="Version de ReelFinder">Version 1.6.0</p>
   </form>
 </dialog>
 <script src="./config.js"></script>
-<script src="./share.js?v=5"></script>
-<script src="./app.js?v=5" defer></script>
+<script src="./share.js?v=6"></script>
+<script src="./app.js?v=6" defer></script>
 </body>
 </html>

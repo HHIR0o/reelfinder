@@ -1,144 +1,145 @@
 import sys
+import io
+import wave
+import tempfile
 import unittest
+import shutil
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from core import reel_url, normalize_results, comment_texts, analyze, video_from_cdn, apify_free_status, instagram_audio, grounded_tracks
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
+from core import (reel_url, normalize_results, analyze, continue_analysis, video_from_cdn,
+                  apify_free_status, instagram_audio, grounded_tracks, actor_run, shazam_tracks)
+from media import clip_windows, audio_clips, recognized_track, extract_media
 
-URL = "https://www.instagram.com/reel/abc/"
-ENV = {"ENABLE_APIFY":"true","APIFY_TOKEN":"test"}
-EMPTY = {"tracks": [], "coverage": "unknown"}
+URL = 'https://www.instagram.com/reel/abc/'
+ENV = {'ENABLE_APIFY':'true','APIFY_TOKEN':'test'}
+ROW = {'caption':'My favourite song', 'videoUrl':'https://a.cdninstagram.com/video.mp4',
+       'musicInfo':{'song_name':'On My Knees','artist_name':'Jonthekid.'},
+       'latestComments':[{'text':'Beachball - Nalin and Kane'}], 'firstComment':'Hexagram - Deftones'}
+VIDEO = (b'video','video/mp4')
+MEDIA = {'audio':b'audio','frames':[(0,b'jpeg'),(2,b'jpeg')],'duration':4,'partial':False,'interval':2}
+SCAN = {'matches':[(0,'On My Knees','Jonthekid.')],'attempted':1,'total':1,'partial':False,'failed':False}
+EMPTY = {'tracks':[],'coverage':'unknown'}
+COMPLETE = {'tracks':[],'coverage':'complete'}
 
-def match(title, artist, source, coverage="complete"):
-    return {"coverage": coverage, "tracks":[{"title":title,"artist":artist,"sources":[source],
-        "confidence":"forte","evidence":f"{title} - {artist}"}]}
+def match(title, artist, source, coverage='complete'):
+    return {'coverage':coverage,'tracks':[{'title':title,'artist':artist,'sources':[source],
+        'confidence':'forte','evidence':f'{title} - {artist}'}]}
 
 class CoreTests(unittest.TestCase):
     def test_normalize_link(self):
-        self.assertEqual(reel_url("https://www.instagram.com/reel/Abc_123/?igsh=abc"), "https://www.instagram.com/reel/Abc_123/")
+        self.assertEqual(reel_url(URL+'?igsh=abc'), URL)
     def test_reject_external(self):
-        for u in ["http://instagram.com/reel/abc/", "https://instagram.com.evil.test/reel/abc/", "https://instagram.com@evil.test/reel/abc/"]:
+        for u in ['http://instagram.com/reel/abc/','https://instagram.com.evil.test/reel/abc/','https://instagram.com@evil.test/reel/abc/']:
             with self.assertRaises(ValueError): reel_url(u)
-    def test_dedup_uncertainty_and_link(self):
-        raw={"tracks":[{"title":"Nude","artist":"Radiohead","confidence":"forte","sources":["audio"],"evidence":"audio"},
-                       {"title":" nude ","artist":" RADIOHEAD ","confidence":"forte","sources":["audio"],"evidence":"audio"}]}
-        result=normalize_results(raw,{"audio"})
-        self.assertEqual(len(result),1)
-        self.assertEqual(result[0]["confidence"],"incertaine")
-        self.assertEqual(result[0]["spotify"],"https://open.spotify.com/search/Nude%20Radiohead")
-    def test_no_fabricated_sources(self):
-        raw={"tracks":[{"title":"A","artist":"B","confidence":"forte","sources":["commentaire"],"evidence":"test"}]}
-        self.assertEqual(normalize_results(raw,{"audio"}),[])
-    def test_comments_include_replies(self):
-        self.assertEqual(comment_texts([{"text":"Song?", "replies":[{"text":"Nude - Radiohead"}]}]),["Song?","Nude - Radiohead"])
-    def test_no_access_returns_empty(self):
-        with patch.dict("os.environ",{"ENABLE_APIFY":"false"}), patch("core.embedded_caption",side_effect=Exception):
-            res=analyze("https://www.instagram.com/reel/abc/","",None,lambda *_:None)
-        self.assertEqual(res["tracks"],[])
-        self.assertEqual(res["sources"]["comments"],"non accessible")
-    def test_manual_comment_pipeline(self):
-        with patch.dict("os.environ",{"ENABLE_APIFY":"false"}), patch("core.gemini_analyze",return_value={"tracks":[{"title":"Nude","artist":"Radiohead","confidence":"forte","sources":["commentaire"],"evidence":"nom dans le commentaire"}]}):
-            res=analyze("","Nude - Radiohead",None,lambda *_:None)
-        self.assertEqual(res["tracks"][0]["confidence"],"probable")
-    def test_provider_pipeline_mock(self):
-        with patch.dict("os.environ",{"ENABLE_APIFY":"true","APIFY_TOKEN":"test"}), patch("core.actor_run",side_effect=[[{"caption":"Découvertes","videoUrl":"https://a.cdninstagram.com/video.mp4"}],[{"text":"Nude - Radiohead"}]]), patch("core.video_from_cdn",return_value=(b"video","video/mp4")),patch("core.gemini_analyze",return_value={"tracks":[{"title":"Nude","artist":"Radiohead","confidence":"probable","sources":["commentaire"],"evidence":"commentaire"}]}):
-            res=analyze("https://www.instagram.com/reel/abc/","",None,lambda *_:None)
-            self.assertEqual(res["sources"]["comments"],"1 analysé(s) (récupérés)")
-        self.assertEqual(res["sources"]["video"],"récupérée")
-    def test_cdn_rejects_non_instagram(self):
-        with self.assertRaises(ValueError): video_from_cdn("https://127.0.0.1/video.mp4")
     def test_share_resolution(self):
-        with patch("core.resolve_share",return_value="https://www.instagram.com/reel/DesmpvOC8ka/") as resolve:
-            self.assertEqual(reel_url("https://www.instagram.com/share/JQsNJgr3-"),"https://www.instagram.com/reel/DesmpvOC8ka/")
-            resolve.assert_called_once_with("https://www.instagram.com/share/JQsNJgr3-")
+        with patch('core.resolve_share',return_value=URL) as resolve:
+            self.assertEqual(reel_url('https://www.instagram.com/share/JQsNJgr3-'),URL)
+            resolve.assert_called_once()
+    def test_cdn_rejects_non_instagram(self):
+        with self.assertRaises(ValueError): video_from_cdn('https://127.0.0.1/video.mp4')
+    def test_no_comment_collection(self):
+        with patch('core.request_json') as request:
+            with self.assertRaises(ValueError): actor_run(URL,'comments',5)
+            request.assert_not_called()
     def test_apify_paid_plan_blocked(self):
-        with patch.dict("os.environ",{"APIFY_TOKEN":"test"}),patch("core.request_json",return_value={"data":{"plan":{"tier":"STARTER"}}}):
-            self.assertFalse(apify_free_status()["allowed"])
+        with patch.dict('os.environ',{'APIFY_TOKEN':'test'}),patch('core.request_json',return_value={'data':{'plan':{'tier':'STARTER'}}}):
+            self.assertFalse(apify_free_status()['allowed'])
     def test_apify_free_credits_check(self):
-        with patch.dict("os.environ",{"APIFY_TOKEN":"test"}),patch("core.request_json",side_effect=[{"data":{"plan":{"tier":"FREE"}}},{"data":{"limits":{"maxMonthlyUsageUsd":5},"current":{"monthlyUsageUsd":1}}}]):
-            self.assertEqual(apify_free_status()["remaining"],4)
+        with patch.dict('os.environ',{'APIFY_TOKEN':'test'}),patch('core.request_json',side_effect=[{'data':{'plan':{'tier':'FREE'}}},{'data':{'limits':{'maxMonthlyUsageUsd':5},'current':{'monthlyUsageUsd':1}}}]):
+            self.assertEqual(apify_free_status()['remaining'],4)
     def test_apify_exhausted(self):
-        with patch.dict("os.environ",{"APIFY_TOKEN":"test"}),patch("core.request_json",side_effect=[{"data":{"plan":{"tier":"FREE"}}},{"data":{"limits":{"maxMonthlyUsageUsd":5},"current":{"monthlyUsageUsd":4.99}}}]):
-            self.assertFalse(apify_free_status()["allowed"])
+        with patch.dict('os.environ',{'APIFY_TOKEN':'test'}),patch('core.request_json',side_effect=[{'data':{'plan':{'tier':'FREE'}}},{'data':{'limits':{'maxMonthlyUsageUsd':5},'current':{'monthlyUsageUsd':4.99}}}]):
+            self.assertFalse(apify_free_status()['allowed'])
+    def test_instagram_audio(self):
+        self.assertEqual(instagram_audio(ROW)['artist'],'Jonthekid.')
+        self.assertIsNone(instagram_audio({'musicInfo':{'song_name':'Original audio','artist_name':'uploader'}}))
+        self.assertEqual(instagram_audio({'musicInfo':{'songName':'Nude','artistName':'Radiohead'}})['title'],'Nude')
+    def test_model_audio_guess_rejected(self):
+        for source in ['audio','shazam','metadata','commentaire']:
+            self.assertEqual(grounded_tracks(match('Spirit of God','Reba McEntire',source),{},True),[])
+    def test_text_source_must_be_present(self):
+        raw=match('Nude','Radiohead','description')
+        self.assertEqual(grounded_tracks(raw,{'description':'My favourite song'}),[])
+        self.assertEqual(len(grounded_tracks(raw,{'description_fournie':'Nude - Radiohead'})),1)
+    def test_only_real_recognition(self):
+        self.assertIsNone(recognized_track({'matches':[],'track':{'title':'Wrong','subtitle':'Artist'}}))
+        self.assertEqual(recognized_track({'matches':[{'id':'1'}],'track':{'title':'Nude','subtitle':'Radiohead'}}),('Nude','Radiohead'))
+    def test_multi_match_dedup(self):
+        scan={'matches':[(0,'Nude','Radiohead'),(10,'nude','radiohead'),(20,'Space Song','Beach House')]}
+        self.assertEqual(len(shazam_tracks(scan)),2)
+    def test_no_access_returns_empty(self):
+        with patch.dict('os.environ',{'ENABLE_APIFY':'false'}),patch('core.embedded_caption',side_effect=Exception):
+            result=analyze(URL,'',None,lambda *_:None)
+        self.assertEqual(result['tracks'],[])
+        self.assertFalse(result['can_continue'])
+    def test_metadata_does_not_skip_sample_comments_never_sent(self):
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]) as scrape,patch('core.video_from_cdn',return_value=VIDEO),patch('core.extract_media',return_value=MEDIA) as extract,patch('core.shazam_scan',return_value=SCAN),patch('core.gemini_analyze',return_value=COMPLETE) as ai:
+            result=analyze(URL,'',None,lambda *_:None)
+        self.assertEqual(len(result['tracks']),1)
+        self.assertEqual(set(result['tracks'][0]['sources']),{'metadata','shazam'})
+        scrape.assert_called_once_with(URL,'details',1)
+        extract.assert_called_once_with(VIDEO)
+        ai.assert_called_once()
+        self.assertNotIn('Beachball',str(ai.call_args))
+        self.assertNotIn('Hexagram',str(ai.call_args))
+        self.assertNotIn('comments',result['sources'])
+        self.assertTrue(result['can_continue'])
+    def test_continue_reuses_data_and_preserves_previous_tracks(self):
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]) as scrape,patch('core.video_from_cdn',return_value=VIDEO) as download,patch('core.extract_media',return_value=MEDIA),patch('core.shazam_scan',return_value=SCAN) as shazam,patch('core.gemini_analyze',side_effect=[COMPLETE,match('Nude','Radiohead','texte')]) as ai:
+            initial=analyze(URL,'',None,lambda *_:None)
+            final=continue_analysis(initial['_resume'],lambda *_:None)
+        self.assertTrue(initial['can_continue'])
+        self.assertFalse(final['can_continue'])
+        self.assertEqual({t['title'] for t in final['tracks']},{'On My Knees','Nude'})
+        self.assertEqual(ai.call_count,2)
+        scrape.assert_called_once();download.assert_called_once();shazam.assert_called_once()
+    def test_multiple_songs_triggers_full_video(self):
+        row=dict(ROW,caption='3 songs')
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[row]),patch('core.video_from_cdn',return_value=VIDEO),patch('core.extract_media',return_value=MEDIA),patch('core.shazam_scan',return_value=SCAN),patch('core.gemini_analyze',side_effect=[COMPLETE,match('Nude','Radiohead','texte')]) as ai:
+            result=analyze(URL,'',None,lambda *_:None)
+        self.assertEqual(ai.call_count,2)
+        self.assertEqual(result['sources']['video'],'analysée')
+        self.assertFalse(result['can_continue'])
+    def test_no_result_falls_back_to_full_video(self):
+        scan=dict(SCAN,matches=[])
+        with patch.dict('os.environ',{'ENABLE_APIFY':'false'}),patch('core.extract_media',return_value=MEDIA),patch('core.shazam_scan',return_value=scan),patch('core.gemini_analyze',side_effect=[EMPTY,EMPTY]) as ai:
+            result=analyze('','',VIDEO,lambda *_:None)
+        self.assertEqual(ai.call_count,2)
+        self.assertEqual(result['tracks'],[])
+        self.assertFalse(result['can_continue'])
+    def test_ai_failure_allows_explicit_retry(self):
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]),patch('core.video_from_cdn',return_value=VIDEO),patch('core.extract_media',return_value=MEDIA),patch('core.shazam_scan',return_value=SCAN),patch('core.gemini_analyze',side_effect=RuntimeError('quota')):
+            result=analyze(URL,'',None,lambda *_:None)
+        self.assertTrue(result['can_continue'])
+        self.assertEqual(len(result['tracks']),1)
+    def test_shazam_failure_falls_back(self):
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]),patch('core.video_from_cdn',return_value=VIDEO),patch('core.extract_media',return_value=MEDIA),patch('core.shazam_scan',side_effect=RuntimeError),patch('core.gemini_analyze',side_effect=[EMPTY,match('Nude','Radiohead','texte')]):
+            result=analyze(URL,'',None,lambda *_:None)
+        self.assertEqual(len(result['tracks']),2)
+        self.assertEqual(result['sources']['fingerprint'],'ShazamIO indisponible')
+    def test_audio_windows(self):
+        self.assertEqual(clip_windows(5),[0.])
+        self.assertEqual(clip_windows(12),[0.])
+        self.assertLessEqual(len(clip_windows(180)),8)
+        self.assertEqual(clip_windows(60)[-1],48)
+        b=io.BytesIO()
+        with wave.open(b,'wb') as audio:
+            audio.setnchannels(1);audio.setsampwidth(2);audio.setframerate(16000);audio.writeframes(b'\x00\x00'*16000*25)
+        clips,gaps=audio_clips(b.getvalue())
+        self.assertFalse(gaps)
+        for _,chunk in clips:
+            with wave.open(io.BytesIO(chunk),'rb') as audio:
+                self.assertLessEqual(audio.getnframes()/audio.getframerate(),12)
+    @unittest.skipUnless(shutil.which('ffmpeg'),'ffmpeg not installed locally')
+    def test_real_media_extraction(self):
+        with tempfile.TemporaryDirectory() as root:
+            path=Path(root)/'sample.mp4'
+            subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-f','lavfi','-i','color=c=black:s=320x240:r=8','-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','5','-c:v','mpeg4','-c:a','aac',str(path)],check=True,timeout=20)
+            result=extract_media((path.read_bytes(),'video/mp4'))
+        self.assertTrue(result['audio']);self.assertGreaterEqual(len(result['frames']),2)
+        self.assertLessEqual(len(result['frames']),30)
+        self.assertFalse(result['partial'])
 
-    def test_regression_instagram_audio_on_my_knees(self):
-        # Regression fixture based on the user's reported label, not a live Instagram response.
-        row = {"musicInfo":{"song_name":"on my knees","artist_name":"jhonthekid","uses_original_audio":True},
-               "videoUrl":"https://a.cdninstagram.com/video.mp4"}
-        with patch.dict("os.environ",ENV), patch("core.actor_run",return_value=[row]) as scrape, patch("core.embedded_caption",return_value=""), patch("core.video_from_cdn") as media, patch("core.gemini_analyze") as ai:
-            res=analyze(URL,"",None,lambda *_:None)
-        self.assertEqual([(t["title"],t["artist"]) for t in res["tracks"]],[("on my knees","jhonthekid")])
-        self.assertEqual(res["tracks"][0]["sources"],["metadata"])
-        self.assertEqual(res["tracks"][0]["spotify"],"https://open.spotify.com/search/on%20my%20knees%20jhonthekid")
-        scrape.assert_called_once_with(URL,"details",1)
-        media.assert_not_called()
-        ai.assert_not_called()
-
-    def test_generic_and_camelcase_metadata(self):
-        self.assertIsNone(instagram_audio({"musicInfo":{"song_name":"Original audio","artist_name":"uploader"}}))
-        self.assertIsNone(instagram_audio({"musicInfo":{"song_name":"Audio original","artist_name":"uploader"}}))
-        self.assertEqual(instagram_audio({"musicInfo":{"songName":"Nude","artistName":"Radiohead"}})["title"],"Nude")
-        self.assertEqual(instagram_audio({"musicInfo":{"song_name":"on my knees de jhonthekid","artist_name":"jhonthekid"}})["title"],"on my knees")
-
-    def test_description_stops_without_media_or_comment_collection(self):
-        row={"caption":"Nude - Radiohead","videoUrl":"https://a.cdninstagram.com/video.mp4"}
-        with patch.dict("os.environ",ENV), patch("core.actor_run",return_value=[row]) as scrape, patch("core.video_from_cdn") as media, patch("core.gemini_analyze",return_value=match("Nude","Radiohead","description")):
-            res=analyze(URL,"",None,lambda *_:None)
-        self.assertEqual(len(res["tracks"]),1)
-        scrape.assert_called_once_with(URL,"details",1)
-        media.assert_not_called()
-
-    def test_reject_unsupported_guess_even_if_model_confident(self):
-        bad=match("Spirit of God","Reba McEntire","audio")
-        self.assertEqual(grounded_tracks(bad,{},True),[])
-        bad=match("Spirit of God","Reba McEntire","description")
-        self.assertEqual(grounded_tracks(bad,{"description":"on my knees - jhonthekid"},False),[])
-        bad=match("Spirit of God","Reba McEntire","metadata")
-        self.assertEqual(grounded_tracks(bad,{},False),[])
-
-    def test_instagram_audio_survives_wrong_gemini_guess(self):
-        row={"caption":"my favourite song", "musicInfo":{"song_name":"on my knees","artist_name":"jhonthekid"},
-             "videoUrl":"https://a.cdninstagram.com/video.mp4","commentsCount":0}
-        with patch.dict("os.environ",ENV), patch("core.actor_run",return_value=[row]) as scrape, patch("core.video_from_cdn",return_value=(b"video","video/mp4")), patch("core.gemini_analyze",return_value=match("Spirit of God","Reba McEntire","audio")):
-            res=analyze(URL,"",None,lambda *_:None)
-        self.assertEqual([t["title"] for t in res["tracks"]],["on my knees"])
-        scrape.assert_called_once_with(URL,"details",1)
-
-    def test_five_comments_sufficient(self):
-        comments=[{"text":f"comment {i}"} for i in range(4)]+[{"text":"Nude - Radiohead"}]
-        with patch.dict("os.environ",ENV), patch("core.actor_run",side_effect=[[{"commentsCount":20}],comments]) as scrape, patch("core.embedded_caption",return_value=""), patch("core.gemini_analyze",return_value=match("Nude","Radiohead","commentaire")):
-            res=analyze(URL,"",None,lambda *_:None)
-        self.assertEqual([c.args[2] for c in scrape.call_args_list],[1,5])
-        self.assertEqual(res["tracks"][0]["title"],"Nude")
-
-    def test_expand_from_five_to_ten(self):
-        comments=[{"text":f"comment {i}"} for i in range(9)]+[{"text":"Nude - Radiohead"}]
-        with patch.dict("os.environ",ENV), patch("core.actor_run",side_effect=[[{"commentsCount":20}],comments[:5],comments]) as scrape, patch("core.embedded_caption",return_value=""), patch("core.gemini_analyze",side_effect=[EMPTY,match("Nude","Radiohead","commentaire")]) as ai:
-            res=analyze(URL,"",None,lambda *_:None)
-        self.assertEqual([c.args[2] for c in scrape.call_args_list],[1,5,10])
-        self.assertEqual(len(ai.call_args.args[0]["commentaires"]),10)
-        self.assertEqual(res["tracks"][0]["title"],"Nude")
-
-    def test_embedded_comments_reused_without_extra_collection(self):
-        comments=[{"text":f"blah {i}"} for i in range(9)]+[{"text":"Nude - Radiohead"}]
-        row={"latestComments":comments,"commentsCount":10}
-        with patch.dict("os.environ",ENV), patch("core.actor_run",return_value=[row]) as scrape, patch("core.embedded_caption",return_value=""), patch("core.gemini_analyze",side_effect=[EMPTY,match("Nude","Radiohead","commentaire")]):
-            res=analyze(URL,"",None,lambda *_:None)
-        scrape.assert_called_once_with(URL,"details",1)
-        self.assertEqual(res["tracks"][0]["title"],"Nude")
-
-    def test_multiple_title_clue_requires_media_even_after_one_match(self):
-        row={"caption":"3 songs: Nude - Radiohead", "videoUrl":"https://a.cdninstagram.com/video.mp4","commentsCount":0}
-        second=match("Space Song","Beach House","texte")
-        with patch.dict("os.environ",ENV), patch("core.actor_run",return_value=[row]), patch("core.video_from_cdn",return_value=(b"video","video/mp4")) as media, patch("core.gemini_analyze",side_effect=[match("Nude","Radiohead","description"),second]):
-            res=analyze(URL,"",None,lambda *_:None)
-        media.assert_called_once()
-        self.assertEqual([t["title"] for t in res["tracks"]],["Nude","Space Song"])
-
-    def test_retains_metadata_on_ai_failure(self):
-        row={"caption":"Listen to this", "musicInfo":{"song_name":"Nude","artist_name":"Radiohead"}}
-        with patch.dict("os.environ",ENV), patch("core.actor_run",return_value=[row]), patch("core.gemini_analyze",side_effect=RuntimeError("quota")):
-            res=analyze(URL,"",None,lambda *_:None)
-        self.assertEqual(res["tracks"][0]["title"],"Nude")
-
-if __name__=="__main__": unittest.main()
+if __name__=='__main__': unittest.main()

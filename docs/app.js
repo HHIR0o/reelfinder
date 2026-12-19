@@ -3,8 +3,8 @@ const $ = id => document.getElementById(id);
 let library = [], analyses = [], filter = "all", busy = false, installEvent;
 const DEFAULT_BACKEND = window.REEL_CONFIG?.backend || "";
 const settings = () => ({ backend: localStorage.getItem("rf-backend") || DEFAULT_BACKEND, code: localStorage.getItem("rf-code") || "" });
-const SOURCE_NAMES = {metadata:"Audio Instagram",description:"Description",video:"Vidéo / audio",comments:"Commentaires"};
-const SOURCE_LABELS = {description:"description",texte:"texte à l'écran",parole:"paroles du présentateur",audio:"son",commentaire:"commentaires",metadata:"audio crédité sur Instagram"};
+const SOURCE_NAMES = {metadata:"Audio Instagram",description:"Description",fingerprint:"ShazamIO",sample:"Images / parole",video:"Vidéo complète"};
+const SOURCE_LABELS = {description:"description",texte:"texte à l'écran",parole:"paroles du présentateur",audio:"son",commentaire:"ancienne source",metadata:"audio crédité sur Instagram",shazam:"empreinte ShazamIO"};
 const create = (tag, cls, value) => {const e=document.createElement(tag);if(cls)e.className=cls;if(value!==undefined)e.textContent=value;return e;};
 const keyOf = t => (t.title+"|"+t.artist).normalize("NFKC").toLowerCase().replace(/\s+/g," ").trim();
 const spotify = t => "https://open.spotify.com/search/"+encodeURIComponent(t.title+" "+t.artist);
@@ -67,7 +67,10 @@ function mergeTrack(raw,url){
 }
 function trackEl(t, controls){
   const box=create("article","track"), left=create("div");
-  left.append(create("div","song",t.title),create("div","artist",t.artist));box.append(left);
+  left.append(create("div","song",t.title),create("div","artist",t.artist));
+  const heard=t.sources.some(s=>["shazam","metadata","audio"].includes(s)), presented=t.sources.some(s=>["texte","description","parole"].includes(s));
+  if(heard||presented)left.append(create("div","track-role",heard&&presented?"Audio et morceau présenté":heard?"Audio du Reel":"Morceau présenté"));
+  box.append(left);
   const a=create("a","spotify","Spotify ↗");a.href=spotify(t);a.target="_blank";a.rel="noopener noreferrer";a.setAttribute("aria-label","Rechercher "+t.title+" sur Spotify");box.append(a);
   const meta=create("div","track-meta"), details=create("details"), summary=create("summary",null,(t.confidence==="incertaine"?"À vérifier":"Confiance "+t.confidence)+" · "+(t.sources.map(s=>SOURCE_LABELS[s]).join(", ")||"source inconnue"));
   details.append(summary,create("p",null,t.evidence||"Lien de recherche Spotify, non vérifié dans le catalogue."));meta.append(details);box.append(meta);
@@ -81,13 +84,18 @@ function trackEl(t, controls){
 function renderSources(container,sources){
   container.replaceChildren();for(const [key,label] of Object.entries(SOURCE_NAMES)){const item=create("div","source");item.append(create("strong",null,label),create("span",null,sources?.[key]||"en attente"));container.append(item);}
 }
-function renderResult(result, url, demo=false){
+function renderResult(result, url, demo=false, id=null){
   const panel=$("result-panel");panel.replaceChildren();panel.hidden=false;
   const header=create("div","result-head");header.append(create("h2",null,"Résultats"),create("span","badge"+(demo?" warning":""),demo?"Exemple fictif":result.tracks.length+" morceau(x)"));panel.append(header);
   const sourceBox=create("div","source-grid");renderSources(sourceBox,result.sources);panel.append(sourceBox);
   for(const t of result.tracks)panel.append(trackEl(t,false));
-  if(!result.tracks.length)panel.append(create("div","empty","Aucun morceau identifié. Importe la vidéo ou les commentaires pour compléter."));
+  if(!result.tracks.length)panel.append(create("div","empty","Aucun morceau identifié de manière fiable."));
   for(const warning of result.warnings||[])panel.append(create("p","message",warning));
+  if(!demo&&id&&result.can_continue===true&&Array.isArray(result.remaining)&&result.remaining.length&&Number(result.continue_until)*1000>Date.now()){
+    const btn=create("button","secondary continue-btn","Continuer à analyser");
+    btn.type="button";btn.onclick=()=>continueResult(id,url,result,btn);panel.append(btn);
+    panel.append(create("p","muted small","Étape restante : "+result.remaining.join(", ")+"."));
+  }
   if(url){const a=create("a","text-btn","Voir le Reel original ↗");a.href=url;a.target="_blank";a.rel="noopener noreferrer";panel.append(a);}
   if(demo)panel.append(create("p","message","Exemple de présentation uniquement. Aucun Reel n’a été analysé et ces morceaux ne sont pas sauvegardés."));
   panel.scrollIntoView({behavior:"smooth",block:"nearest"});
@@ -99,7 +107,7 @@ function renderRecent(){
     const row=create("button","recent-item");row.type="button";const body=create("div","body");
     body.append(create("strong",null,item.result.tracks[0]?.title||"Analyse sans résultat"),create("small",null,new Date(item.date).toLocaleDateString("fr-BE")+" · "+item.result.tracks.length+" morceau(x)"));
     row.append(create("div","count",String(item.result.tracks.length)),body,create("span","arrow","↗"));
-    row.onclick=()=>{tab("analyse");renderResult(item.result,item.url,false);};container.append(row);
+    row.onclick=()=>{tab("analyse");renderResult(item.result,item.url,false,item.id);};container.append(row);
   }
 }
 function renderLibrary(){
@@ -135,27 +143,43 @@ async function poll(id,url){
     if(job.status==="done"){
       const r=job.result; r.tracks=(r.tracks||[]).map(safeTrack).filter(Boolean);
       for(const t of r.tracks)mergeTrack(t,url);
-      analyses.unshift({id,date:new Date().toISOString(),url,result:r});analyses=analyses.slice(0,100);
-      await persist();renderRecent();renderLibrary();renderResult(r,url);localStorage.removeItem("rf-job");return;
+      const old=analyses.find(a=>a.id===id);
+      analyses=analyses.filter(a=>a.id!==id);
+      analyses.unshift({id,date:old?.date||new Date().toISOString(),url,result:r});analyses=analyses.slice(0,100);
+      await persist();renderRecent();renderLibrary();renderResult(r,url,false,id);localStorage.removeItem("rf-job");return;
     }
     await sleep(2500);
   }
   throw Error("Analyse toujours en attente ou serveur indisponible. Relance si nécessaire.");
 }
+async function continueResult(id,url,result,btn){
+  if(busy)return;
+  btn.disabled=true;message($("form-message"),"");setBusy(true);
+  $("stage").textContent="Reprise de l'analyse…";renderSources($("live-sources"),result.sources);
+  try{
+    const r=await req("/api/jobs/"+encodeURIComponent(id)+"/continue",{method:"POST"});
+    result.can_continue=false;result.remaining=[];
+    localStorage.setItem("rf-job",JSON.stringify({id:r.id,url:r.url}));
+    await poll(r.id,r.url);
+  }catch(err){
+    if(err.status===404){result.can_continue=false;result.remaining=[];await persist();renderResult(result,url,false,id);}
+    message($("form-message"),err.message,true);localStorage.removeItem("rf-job");
+  }finally{setBusy(false);btn.disabled=false;}
+}
 $("analysis-form").onsubmit=async e=>{
   e.preventDefault();if(busy)return;message($("form-message"),"");$("result-panel").hidden=true;
   try{
     const s=settings();if(!s.backend||!s.code){showSettings();throw Error("Renseigne ton serveur et le code d’accès dans les réglages.");}
-    const url=normalizeUrl($("reel-url").value), comments=$("comments").value.trim(), video=$("video").files[0];
-    if(!url&&!comments&&!video)throw Error("Ajoute un lien Instagram, une vidéo ou des commentaires.");
+    const url=normalizeUrl($("reel-url").value), description=$("description").value.trim(), video=$("video").files[0];
+    if(!url&&!description&&!video)throw Error("Ajoute un lien Instagram, une vidéo ou une description.");
     if(video&&video.size>20*1024*1024)throw Error("Vidéo trop volumineuse (20 Mo maximum).");
     setBusy(true);$("stage").textContent="Connexion au serveur… (jusqu’à une minute)";renderSources($("live-sources"),{});
-    const form=new FormData();form.append("url",url);form.append("comments",comments);if(video)form.append("video",video);
+    const form=new FormData();form.append("url",url);form.append("description",description);if(video)form.append("video",video);
     const r=await req("/api/jobs",{method:"POST",body:form},s);
     localStorage.setItem("rf-job",JSON.stringify({id:r.id,url:r.url}));await poll(r.id,r.url);
   }catch(err){message($("form-message"),err.message,true);localStorage.removeItem("rf-job");}finally{setBusy(false);}
 };
-$("demo").onclick=()=>{const t=[{title:"Nude",artist:"Radiohead",confidence:"forte",sources:["texte"],evidence:"Exemple de titre affiché à l’écran."},{title:"Space Song",artist:"Beach House",confidence:"probable",sources:["commentaire"],evidence:"Exemple de réponse dans les commentaires."},{title:"Japanese Denim",artist:"Daniel Caesar",confidence:"incertaine",sources:["audio"],evidence:"Exemple de piste à vérifier."}];renderResult({tracks:t,sources:{description:"exemple",video:"exemple",comments:"exemple"},warnings:[]},"",true);};
+$("demo").onclick=()=>{const t=[{title:"Nude",artist:"Radiohead",confidence:"forte",sources:["texte"],evidence:"Exemple de titre affiché à l’écran."},{title:"Space Song",artist:"Beach House",confidence:"probable",sources:["shazam"],evidence:"Exemple de correspondance audio."},{title:"Japanese Denim",artist:"Daniel Caesar",confidence:"incertaine",sources:["audio"],evidence:"Exemple de piste à vérifier."}];renderResult({tracks:t,sources:{metadata:"exemple",description:"exemple",fingerprint:"exemple",sample:"exemple",video:"exemple"},warnings:[]},"",true);};
 $("export").onclick=()=>{const data=JSON.stringify({version:1,library,analyses},null,2),url=URL.createObjectURL(new Blob([data],{type:"application/json"})),a=create("a");a.href=url;a.download="reelfinder-sauvegarde.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);};
 $("import").onclick=()=>$("import-file").click();
 $("import-file").onchange=async e=>{try{const f=e.target.files[0];if(!f)return;if(f.size>2e6)throw Error("Sauvegarde trop volumineuse.");const data=JSON.parse(await f.text());if(data.version!==1||!Array.isArray(data.library))throw Error("Format de sauvegarde invalide.");let count=0;for(const t of data.library.slice(0,5000)){if(safeTrack(t)){mergeTrack(t,"");count++;}}if(Array.isArray(data.analyses)){for(const a of data.analyses.slice(0,100)){if(!a||typeof a.id!=="string"||Number.isNaN(Date.parse(a.date))||!Array.isArray(a.result?.tracks))continue;let url="";try{url=normalizeUrl(a.url||"");}catch{continue;}if(!analyses.some(x=>x.id===a.id)){analyses.push({id:a.id.slice(0,80),date:a.date,url,result:{tracks:a.result.tracks.map(safeTrack).filter(Boolean),sources:{},warnings:["Analyse importée depuis une sauvegarde."]}});}}analyses.sort((a,b)=>Date.parse(b.date)-Date.parse(a.date));analyses=analyses.slice(0,100);}await persist();renderLibrary();renderRecent();message($("backup-message"),count+" morceau(x) importé(s).");}catch(err){message($("backup-message"),err.message,true);}finally{e.target.value="";}};

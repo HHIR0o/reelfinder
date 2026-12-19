@@ -32,8 +32,8 @@ dans les variables d'environnement Render. Sur https://aistudio.google.com/api-k
 créer une clé dans un projet éligible à l'offre gratuite, sans activer de facturation.
 Si Apify est utilisé, rester sur son offre gratuite sans facturation supplémentaire,
 vérifier que la méthode de collecte est autorisée par Instagram, puis ajouter le token.
-Le backend limite chaque Actor à 0,15 USD et recherche d'abord 5 commentaires puis
-10 au maximum si nécessaire ; le second appel peut récupérer à nouveau les cinq premiers.
+Le backend limite chaque Actor à 0,15 USD et effectue une seule collecte des
+informations du Reel. Aucun commentaire n'est recherché ni envoyé à Gemini.
 Les crédits gratuits
 peuvent être épuisés, et les services tiers peuvent changer de conditions.
 Il vérifie le plan Apify Free et le plafond mensuel de 5 USD avant chaque appel,
@@ -64,24 +64,27 @@ avoir exporté la bibliothèque. Tester le traitement hors réseau : `node tests
 
 Le bouton « Essayer un exemple » montre des résultats fictifs, sans requête réseau ni sauvegarde.
 Pour un essai réel, utiliser un Reel public dont on connaît déjà les titres :
-1. collé seulement ; vérifier le statut de la vidéo, description, commentaires et résultats ;
-2. si l'accès échoue, importer le MP4/MOV (20 Mo maximum) et coller les commentaires ;
+1. coller le Reel ; vérifier le statut du crédit Instagram, ShazamIO, images et vidéo complète ;
+2. si l'accès échoue, importer le MP4/MOV (20 Mo maximum) et coller la description si nécessaire ;
 3. cliquer Spotify et vérifier les titres ; les liens sont des recherches et ne garantissent pas la fiche exacte.
 4. contrôler la bibliothèque, le marquage et l'export.
 
-L'analyse intelligente privilégie le titre audio nommé dans les métadonnées Instagram
-(notamment musicInfo.song_name et musicInfo.artist_name), puis la description et les
-commentaires inclus dans la première extraction. Elle télécharge la vidéo uniquement
-si les indices ne suffisent pas, puis recherche 5 commentaires et jusqu'à 10 au besoin.
-Elle peut manquer des titres supplémentaires lorsque les indices semblent complets.
-Le backend utilise l'oEmbed officiel pour la description lorsqu'elle est disponible,
-et une intégration facultative de l'Actor Apify Instagram Scraper pour les données
-publiques. Les commentaires et les réponses peuvent être partiels et Instagram
-peut bloquer l'accès. Gemini traite l'audio, le texte vidéo et le contexte, mais ne
-remplace pas un moteur d'empreintes musicales ; les suppositions fondées uniquement sur
-le son ne sont pas ajoutées aux résultats. Le crédit audio Instagram est conservé sans
-modification par Gemini, mais ne garantit pas la disponibilité du titre sur Spotify.
-Aucun résultat n'est simulé en mode réel.
+ReelFinder 1.6.0 : récupération du crédit audio et de la description Instagram, puis
+extraction locale de l'audio et des images du Reel par FFmpeg. ShazamIO reconnaît les
+morceaux réellement joués dans au maximum 8 extraits de 12 secondes, sans tentative
+de contournement si le service refuse ou limite une requête. Gemini reçoit la piste
+audio et jusqu'à 30 images échantillonnées (une toutes les 2 secondes pour les Reels
+courts) dans une requête, pour repérer les titres explicitement affichés ou prononcés.
+L'échantillonnage local couvre au maximum 180 secondes et les extraits brefs peuvent être manqués.
+La vidéo complète n'est analysée que si les indices sont insuffisants, ou à la demande
+via Continuer à analyser. La reprise utilise les informations précédentes sans nouvelle
+collecte Instagram ni reconnaissance ShazamIO. Elle est utilisable pendant au maximum
+30 minutes si le serveur reste actif ; seuls deux états de reprise sont conservés.
+Si tous les modes sont épuisés sans résultat, aucun titre n'est inventé.
+Les crédits Instagram et les correspondances ShazamIO ne garantissent pas la présence
+du morceau dans le catalogue Spotify. ShazamIO est une bibliothèque non officielle
+sans abonnement configuré ; elle peut cesser de fonctionner et les conditions du service
+doivent être respectées. Vérifier la disponibilité et les autorisations avant usage.
 
 Render Free peut se mettre en veille (~1 minute de réveil). Les jobs sont temporaires
 en mémoire, un redémarrage les perd. La PWA reprend le suivi d'un job en cours à
