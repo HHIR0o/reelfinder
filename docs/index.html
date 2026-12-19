@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#141613">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="description" content="Retrouve les musiques présentées dans tes Reels.">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="apple-touch-icon" href="./icon-192.png">
+<link rel="icon" href="./icon-192.png">
+<link rel="stylesheet" href="./style.css">
+<title>ReelFinder</title>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <a class="brand" href="#analyse" aria-label="ReelFinder, accueil"><span class="logo"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5 13v6M10 8v16M15 4v24M20 10v12M25 14v4" stroke="currentColor" stroke-width="2.7" stroke-linecap="round"/></svg></span>reel<span>finder</span><span class="dot">.</span></a>
+    <button id="settings-open" class="icon-btn" aria-label="Réglages" title="Réglages"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4v6M16 14v6" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+  </header>
+  <main>
+    <section id="analyse-view" class="view">
+      <div class="intro">
+        <div class="eyebrow"><span class="tiny-wave">〰</span> TES DÉCOUVERTES MUSICALES</div>
+        <h1>De Reel<br>en <em>musique.</em></h1>
+        <p>Colle un Reel Instagram. Retrouve les titres, même ceux cachés dans les commentaires.</p>
+      </div>
+      <form id="analysis-form" class="panel input-panel">
+        <label for="reel-url">Lien du Reel</label>
+        <div class="input-wrap">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13.5a4 4 0 0 0 6 .5l3-3a4 4 0 0 0-5.7-5.7l-1.6 1.6M14 10.5a4 4 0 0 0-6-.5l-3 3a4 4 0 0 0 5.7 5.7l1.6-1.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <input id="reel-url" type="url" inputmode="url" autocomplete="off" placeholder="instagram.com/reel/…" spellcheck="false">
+          <button type="button" class="text-btn" id="paste">Coller</button>
+        </div>
+        <details id="manual"><summary>Importer une vidéo ou des commentaires</summary>
+          <div class="manual-fields">
+            <label for="video">Vidéo MP4 / MOV · 20 Mo max.</label>
+            <input id="video" type="file" accept="video/mp4,video/quicktime,.mp4,.mov">
+            <label for="comments">Commentaires ou description copiés</label>
+            <textarea id="comments" maxlength="16000" rows="4" placeholder="Colle le texte ici…"></textarea>
+          </div>
+        </details>
+        <button id="analyse-button" type="submit" class="primary"><span>Analyser le Reel</span><span aria-hidden="true">→</span></button>
+        <p id="form-message" role="status" class="message" hidden></p>
+        <div id="progress" class="progress" hidden aria-live="polite">
+          <div class="progress-track"><div></div></div>
+          <strong id="stage">Démarrage…</strong>
+          <div id="live-sources" class="source-grid"></div>
+        </div>
+      </form>
+      <section id="result-panel" class="results" hidden aria-live="polite"></section>
+      <section class="recent-section">
+        <div class="section-head"><h2>Dernières analyses</h2><button class="text-btn" data-tab="library">Tout voir →</button></div>
+        <div id="recent" class="recent-list"></div>
+      </section>
+      <div class="sample-line"><span>Tu veux voir à quoi ça ressemble ?</span> <button id="demo" class="text-btn" type="button">Essayer un exemple</button></div>
+    </section>
+    <section id="library-view" class="view" hidden>
+      <div class="intro library-intro"><div class="eyebrow">TA COLLECTION</div><h1>Bibliothèque<span class="dot">.</span></h1><p id="library-count">0 morceau enregistré</p></div>
+      <div class="filters">
+        <input id="search" type="search" placeholder="Rechercher un morceau ou un artiste" aria-label="Rechercher">
+        <div class="pills" role="group" aria-label="Filtrer">
+          <button class="pill active" data-filter="all">Tous</button><button class="pill" data-filter="new">À ajouter</button><button class="pill" data-filter="saved">Déjà ajoutés</button>
+        </div>
+      </div>
+      <div id="library-list"></div>
+      <div class="backup"><button id="export" class="secondary">Exporter</button><button id="import" class="secondary">Importer</button><input id="import-file" hidden type="file" accept="application/json,.json"></div>
+      <p class="message" id="backup-message" role="status" hidden></p>
+    </section>
+  </main>
+  <nav class="tabs" aria-label="Navigation principale">
+    <button id="tab-analyse" class="tab active" data-tab="analyse"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h4M5 3v4m14-4h-4m4 0v4M5 21h4m-4 0v-4m14 4h-4m4 0v-4M8 12h2l2-4 2 8 2-4h1" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>Analyser</button>
+    <button id="tab-library" class="tab" data-tab="library"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M8 4v16M12 4v16M15 5l5 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>Bibliothèque</button>
+  </nav>
+</div>
+<dialog id="settings">
+  <form id="settings-form" method="dialog">
+    <div class="section-head"><h2>Réglages</h2><button type="button" class="icon-btn" id="settings-close" aria-label="Fermer">×</button></div>
+    <label for="backend-url">Adresse du serveur Render</label><input id="backend-url" type="url" placeholder="https://…onrender.com">
+    <label for="access-code">Code d'accès personnel</label><input id="access-code" type="password" autocomplete="off" placeholder="APP_ACCESS_KEY">
+    <p class="muted small">Le code reste sur cet appareil. Tes clés Gemini et Apify restent exclusivement sur Render.</p>
+    <button type="button" id="check-server" class="secondary">Tester la connexion</button>
+    <p id="config-status" class="message" role="status" hidden></p>
+    <button class="primary" type="submit">Enregistrer <span>→</span></button>
+    <div class="install-note"><strong>Installer l'application</strong><p>Android : menu du navigateur → Installer. iPhone : Safari → Partager → Sur l'écran d'accueil.</p><button id="install" type="button" class="secondary" hidden>Installer ReelFinder</button></div>
+  </form>
+</dialog>
+<script src="./config.js"></script>
+<script src="./app.js" defer></script>
+</body>
+</html>
