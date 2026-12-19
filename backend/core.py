@@ -13,7 +13,7 @@ from media import extract_media, shazam_scan
 
 MAX_VIDEO = 20 * 1024 * 1024
 SOURCES = {"description", "texte", "parole", "audio", "metadata", "shazam", "pochette"}
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.6.2"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
 def reel_url(value, *, resolve=True):
@@ -442,7 +442,21 @@ def make_result(tracks, sources, warnings, resume=None, albums=None):
     return result
 
 
-def continue_analysis(state, progress):
+def diagnostic_summary(raw, tracks, albums):
+    """Private, compact diagnostic: candidates from Gemini, not library results."""
+    def candidates(key):
+        items = raw.get(key, []) if isinstance(raw,dict) else []
+        if not isinstance(items,list):
+            return []
+        return [{"title":text(i.get("title"),180),"artist":text(i.get("artist"),180),
+                 "confidence":text(i.get("confidence"),20),"evidence":text(i.get("evidence"),250)}
+                for i in items[:60] if isinstance(i,dict)]
+    return {"status":"response", "coverage":text(raw.get("coverage"),30) if isinstance(raw,dict) else "",
+            "tracks":candidates("tracks"),"albums":candidates("albums"),
+            "accepted_tracks":len(tracks),"accepted_albums":len(albums)}
+
+
+def continue_analysis(state, progress, inspect=None):
     """Run the previously omitted full-video pass; retain all earlier confirmed tracks."""
     tracks = state["tracks"]
     albums = state.get("albums",[])
@@ -450,21 +464,29 @@ def continue_analysis(state, progress):
     warnings = list(state["warnings"])
     sources["video"] = "analyse en cours"
     progress("Analyse complète de la vidéo", sources)
+    if inspect:
+        inspect("video", {"status":"attempted"})
     try:
         data = ai_data(state["details"], tracks)
         raw = gemini_analyze(data, state["video"])
-        tracks = merge_tracks(tracks, grounded_tracks(raw, data, True))
-        albums = merge_albums(albums,grounded_albums(raw,True))
+        observed = grounded_tracks(raw, data, True)
+        covers = grounded_albums(raw,True)
+        if inspect:
+            inspect("video",diagnostic_summary(raw,observed,covers))
+        tracks = merge_tracks(tracks, observed)
+        albums = merge_albums(albums,covers)
         sources["video"] = "analysée"
         if not credible_completion(raw, tracks, state["details"]):
             warnings.append("Des morceaux peuvent rester non identifiés malgré l'analyse complète.")
     except Exception:
+        if inspect:
+            inspect("video", {"status":"failed"})
         sources["video"] = "analyse indisponible"
         warnings.append("L'analyse complète avec Gemini n'a pas abouti (quota, service ou format). Les résultats précédents sont conservés.")
     return make_result(tracks, sources, warnings, albums=albums)
 
 
-def analyze(url, manual_description, manual_video, progress):
+def analyze(url, manual_description, manual_video, progress, inspect=None):
     sources = {"metadata":"non accessible", "description":"non accessible",
                "fingerprint":"non analysée", "sample":"non analysés", "video":"non analysée"}
     details = {"description":"", "description_fournie":manual_description.strip()[:16000], "audio_instagram":None}
@@ -494,12 +516,14 @@ def analyze(url, manual_description, manual_video, progress):
         progress("Récupération de la vidéo pour vérifier les autres morceaux", sources)
         try: video = video_from_cdn(row["videoUrl"])
         except Exception: warnings.append("Vidéo non récupérée ; importe-la manuellement si nécessaire.")
-    audio, frames, partial = None, [], False
+    audio, frames, partial, sample_info = None, [], False, {}
     if video:
         try:
             progress("Extraction de l'audio et des images", sources)
             sampled = extract_media(video)
             audio, frames, partial = sampled["audio"], sampled["frames"], sampled["partial"]
+            sample_info = {"duration":sampled["duration"],"interval":sampled["interval"],
+                           "origin":"fichier importé" if manual_video else "vidéo Instagram récupérée"}
             if partial:
                 warnings.append("Échantillonnage limité : les extraits longs ou textes très brefs peuvent être manqués.")
         except Exception:
@@ -535,13 +559,21 @@ def analyze(url, manual_description, manual_video, progress):
         progress("Analyse des images, de la parole et de la description", sources)
         try:
             data = ai_data(details, tracks)
+            if inspect:
+                inspect("frames", {"images":frames, **sample_info})
+                inspect("sample", {"status":"attempted"})
             raw = gemini_analyze(data, audio=audio, frames=frames)
-            tracks = merge_tracks(tracks, grounded_tracks(raw, data, frames=bool(frames), audio=bool(audio)))
+            observed = grounded_tracks(raw, data, frames=bool(frames), audio=bool(audio))
             albums = grounded_albums(raw,bool(frames))
+            if inspect:
+                inspect("sample", diagnostic_summary(raw,observed,albums))
+            tracks = merge_tracks(tracks, observed)
             completion = credible_completion(raw, tracks, details)
             if frames or audio:
                 sources["sample"] = f'{len(frames)} image(s)' + (" + parole" if audio else "")
         except Exception:
+            if inspect:
+                inspect("sample", {"status":"failed"})
             ai_failed = True
             sources["sample"] = "analyse indisponible"
             warnings.append("L'analyse Gemini des indices n'a pas abouti. Les correspondances audio restent disponibles.")
@@ -553,6 +585,6 @@ def analyze(url, manual_description, manual_video, progress):
             sources["video"] = "à la demande"
             extra = "Vidéo complète non analysée. Tu peux poursuivre pour vérifier les passages manquants."
             return make_result(tracks, sources, warnings + [extra], state, albums)
-        return continue_analysis(state, progress)
+        return continue_analysis(state, progress, inspect)
     return make_result(tracks, sources, warnings, albums=albums)
 

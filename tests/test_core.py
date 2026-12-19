@@ -81,6 +81,18 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(grounded_tracks(raw,{},frames=True),[])
         self.assertEqual(len(grounded_albums(raw,True)),1)
         self.assertEqual(grounded_albums(raw,False),[])
+    def test_inspection_records_exact_gemini_inputs_and_rejected_candidates(self):
+        events={}
+        bad=match('Unsupported song','Unknown artist','description')
+        with patch.dict('os.environ',{'ENABLE_APIFY':'false'}),patch('core.extract_media',return_value=MEDIA),patch('core.shazam_scan',return_value={'matches':[],'attempted':1,'total':1,'partial':False,'failed':False}),patch('core.gemini_analyze',side_effect=[bad,EMPTY]) as ai:
+            result=analyze('','',VIDEO,lambda *_:None,lambda k,v:events.update({k:v}))
+        self.assertEqual(events['frames']['images'],ai.call_args_list[0].kwargs['frames'])
+        self.assertEqual(events['frames']['origin'],'fichier importé')
+        self.assertEqual(events['sample']['tracks'][0]['title'],'Unsupported song')
+        self.assertEqual(events['sample']['accepted_tracks'],0)
+        self.assertEqual(events['video']['status'],'response')
+        self.assertEqual(result['tracks'],[])
+        self.assertNotIn('inspection',result)
     def test_cover_can_support_artist_of_named_song(self):
         raw=match('Jigsaw Falling Into Place','Radiohead','texte')
         raw['tracks'][0].update(sources=['texte','pochette'],evidence='00:03 Jigsaw Falling Into Place shown beside In Rainbows cover by Radiohead')

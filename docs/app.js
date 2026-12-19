@@ -92,6 +92,60 @@ function trackEl(t, controls){
 function renderSources(container,sources){
   container.replaceChildren();for(const [key,label] of Object.entries(SOURCE_NAMES)){const item=create("div","source");item.append(create("strong",null,label),create("span",null,sources?.[key]||"en attente"));container.append(item);}
 }
+function imageTime(seconds){
+  const n=Math.max(0,Math.floor(Number(seconds)||0));
+  return String(Math.floor(n/60)).padStart(2,"0")+":"+String(n%60).padStart(2,"0");
+}
+function diagnosticPass(label,pass){
+  if(!pass)return null;
+  const section=create("div","diagnostic-pass");
+  section.append(create("strong",null,label));
+  if(pass.status!=="response"){
+    section.append(create("p","small",pass.status==="failed"?"Requête ou traitement Gemini en échec.":"Requête préparée, réponse non disponible."));
+    return section;
+  }
+  const tracks=Array.isArray(pass.tracks)?pass.tracks:[], albums=Array.isArray(pass.albums)?pass.albums:[];
+  section.append(create("p","small",tracks.length+" titre(s) proposé(s) par Gemini, "+pass.accepted_tracks+" retenu(s) ; "+albums.length+" pochette(s) proposée(s), "+pass.accepted_albums+" retenue(s)."));
+  for(const [items,type] of [[tracks,"Morceau"],[albums,"Album"]]){
+    for(const item of items){
+      const p=create("p","diagnostic-candidate");
+      p.append(create("strong",null,type+" : "+(item.title||"Sans titre")+(item.artist?" — "+item.artist:"")),create("small",null,[item.confidence,item.evidence].filter(Boolean).join(" · ")));
+      section.append(p);
+    }
+  }
+  return section;
+}
+function showInspection(id,container,btn){
+  btn.disabled=true;container.replaceChildren(create("p","small","Chargement des images du serveur…"));
+  req("/api/jobs/"+encodeURIComponent(id)+"/inspection").then(data=>{
+    container.replaceChildren();
+    const f=data.frames||{}, frames=Array.isArray(f.images)?f.images:[];
+    container.append(create("p","small",data.sample?.status==="response"?
+      "Images JPEG exactes envoyées à Gemini lors de la première analyse. Les horaires sont approximatifs.":
+      "Images JPEG préparées pour la requête Gemini ; la réponse n'a pas été confirmée."));
+    if(f.origin)container.append(create("p","small",f.origin+(Number.isFinite(f.duration)?" · "+imageTime(f.duration):"")+(f.interval?" · intervalle "+f.interval+" s":"")));
+    if(frames.length){
+      const gallery=create("div","frame-gallery");
+      for(const frame of frames){
+        if(typeof frame.jpeg!=="string"||!frame.jpeg.startsWith("/9j/"))continue;
+        const figure=create("button","frame-tile");figure.type="button";
+        const img=create("img");img.src="data:image/jpeg;base64,"+frame.jpeg;img.alt="Image vers "+imageTime(frame.seconds);img.loading="lazy";
+        figure.append(img,create("span",null,imageTime(frame.seconds)+" · Agrandir"));
+        figure.setAttribute("aria-expanded","false");
+        figure.onclick=()=>{const enlarged=figure.classList.toggle("enlarged");figure.setAttribute("aria-expanded",String(enlarged));figure.lastElementChild.textContent=imageTime(frame.seconds)+(enlarged?" · Réduire":" · Agrandir");};
+        gallery.append(figure);
+      }
+      container.append(gallery);
+    }else container.append(create("p","small",f.omitted?"Les images dépassent la limite de mémoire de l'aperçu.":"Aucune image disponible pour cet échantillon."));
+    const diagnostic=create("details");diagnostic.append(create("summary",null,"Réponse de Gemini avant filtrage"));
+    diagnostic.append(create("p","small","Ces propositions sont des indices de diagnostic, pas des morceaux validés."));
+    for(const [label,pass] of [["Images, description et parole",data.sample],["Vidéo complète",data.video]]){
+      const section=diagnosticPass(label,pass);if(section)diagnostic.append(section);
+    }
+    container.append(diagnostic);
+    if(data.video)container.append(create("p","small","Pour la vidéo complète, Gemini effectue son propre échantillonnage interne : ses images individuelles ne sont pas retournées."));
+  }).catch(err=>container.replaceChildren(create("p","message error",err.message))).finally(()=>{btn.disabled=false;});
+}
 function renderResult(result, url, demo=false, id=null){
   const panel=$("result-panel");panel.replaceChildren();panel.hidden=false;
   const header=create("div","result-head");header.append(create("h2",null,"Résultats"),create("span","badge"+(demo?" warning":""),demo?"Exemple fictif":result.tracks.length+" morceau(x)"));panel.append(header);
@@ -109,6 +163,13 @@ function renderResult(result, url, demo=false, id=null){
     }
   }
   for(const warning of result.warnings||[])panel.append(create("p","message",warning));
+  if(!demo&&id&&Number(result.inspection_until)*1000>Date.now()){
+    const inspection=create("details","inspection"),summary=create("summary",null,"Voir les images analysées par Gemini"),body=create("div","inspection-body");
+    const load=create("button","secondary","Afficher les images");load.type="button";const content=create("div");
+    load.onclick=()=>showInspection(id,content,load);
+    body.append(create("p","small","Aperçu temporaire (30 min maximum), sans nouvelle requête d'IA."),load,content);
+    inspection.append(summary,body);panel.append(inspection);
+  }
   if(!demo&&id&&result.can_continue===true&&Array.isArray(result.remaining)&&result.remaining.length&&Number(result.continue_until)*1000>Date.now()){
     const btn=create("button","secondary continue-btn","Continuer à analyser");
     btn.type="button";btn.onclick=()=>continueResult(id,url,result,btn);panel.append(btn);

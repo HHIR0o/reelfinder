@@ -3,6 +3,7 @@ import secrets
 import time
 import threading
 import asyncio
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,6 +20,8 @@ executor = ThreadPoolExecutor(max_workers=1)
 starts = []
 RESUME_TTL = 1800
 MAX_RESUMES = 2
+MAX_INSPECTIONS = 2
+MAX_INSPECTION_BYTES = 8_000_000
 
 @app.middleware("http")
 async def limit_upload(request, call_next):
@@ -62,21 +65,40 @@ def prune_jobs(now):
             j.pop("resume",None)
             if j.get("result"):
                 j["result"].update(can_continue=False,remaining=[])
+        if key in jobs and j.get("inspection") and j["status"]!="running" and now>=j.get("inspection_until",0):
+            j.pop("inspection",None)
     resumable = sorted((j for j in jobs.values() if j.get("resume")),key=lambda j:j["expires"],reverse=True)
     for j in resumable[MAX_RESUMES:]:
         j.pop("resume",None)
         j["result"].update(can_continue=False,remaining=[])
+    inspected=sorted((j for j in jobs.values() if j.get("inspection")),key=lambda j:j.get("inspection_until",0),reverse=True)
+    for j in inspected[MAX_INSPECTIONS:]:
+        j.pop("inspection",None)
 
 def worker(id_, url=None, description="", video=None, state=None):
     def progress(stage, sources):
         with lock:
             jobs[id_].update(stage=stage, sources=dict(sources))
+    def inspect(kind, value):
+        # Retain exact JPEG bytes, never the audio/video in this diagnostic.
+        if kind=="frames":
+            images=value["images"]
+            if sum(len(image) for _,image in images)>MAX_INSPECTION_BYTES:
+                value={**value,"images":[],"omitted":True}
+        with lock:
+            job=jobs[id_]
+            job.setdefault("inspection",{})[kind]=value
+            job["inspection_until"]=time.time()+RESUME_TTL
+            prune_jobs(time.time())
     try:
-        result = continue_analysis(state,progress) if state else analyze(url, description, video, progress)
+        result = continue_analysis(state,progress,inspect) if state else analyze(url, description, video, progress,inspect)
         resume = result.pop("_resume",None)
         with lock:
             job = jobs[id_]
             job.update(status="done", stage="Analyse terminée", result=result, sources=result["sources"], created=time.time())
+            if job.get("inspection"):
+                job["inspection_until"]=time.time()+RESUME_TTL
+                result["inspection_until"]=job["inspection_until"]
             if resume:
                 job.update(resume=resume, expires=time.time()+RESUME_TTL)
                 result["continue_until"] = job["expires"]
@@ -165,4 +187,20 @@ def get_job(job_id: str, authorization: str = Header(default="")):
         prune_jobs(time.time())
         if job_id not in jobs:
             raise HTTPException(404, "Analyse expirée ou serveur redémarré. Relance le Reel.")
-        return {k:v for k,v in jobs[job_id].items() if k not in ("created","resume","expires")}
+        return {k:v for k,v in jobs[job_id].items() if k not in ("created","resume","expires","inspection","inspection_until")}
+
+
+@app.get("/api/jobs/{job_id}/inspection")
+def get_inspection(job_id: str, authorization: str = Header(default="")):
+    authorize(authorization)
+    with lock:
+        prune_jobs(time.time())
+        job=jobs.get(job_id)
+        if not job or not job.get("inspection"):
+            raise HTTPException(404,"Aperçu expiré ou indisponible. Relance le Reel pour le recréer.")
+        inspection=dict(job["inspection"])
+        frame_data=dict(inspection.get("frames",{}))
+        frames=frame_data.pop("images",[])
+    inspection["frames"]={**frame_data,"images":[{"seconds":seconds,
+        "jpeg":base64.b64encode(image).decode("ascii")} for seconds,image in frames]}
+    return JSONResponse(inspection,headers={"Cache-Control":"no-store, private"})
