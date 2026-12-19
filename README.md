@@ -39,6 +39,13 @@ Si la vidéo n'est pas récupérable, l'analyse est signalée comme incomplète
 de la même réponse Apify sont vérifiées, sans nouvelle collecte ; un refus
 d'accès ou une limitation arrête les tentatives. Une vidéo MP4/MOV de 100 Mo
 maximum peut être importée sans lien Instagram pour éviter une autre collecte.
+Un téléchargement peut être retenté une fois sur la même adresse en cas de panne
+transitoire. Si le CDN fournit un validateur HTTP, la reprise utilise Range et
+If-Range ; sinon elle recommence le téléchargement. Un refus (401, 403 ou 429)
+arrête les tentatives. Une redirection n'est suivie que vers un CDN Meta autorisé.
+Après un échec transitoire, le bouton « Réessayer le téléchargement » permet
+une reprise manuelle bornée dans les 30 minutes, sans relancer Apify. Les logs
+n'affichent que le statut technique, le code HTTP éventuel et le volume reçu.
 Les vidéos de plus de 20 Mio et jusqu'à 100 Mio sont traitées depuis des fichiers
 temporaires (audio et images extraits de l'original, envoi direct via Gemini Files API
 si l'analyse complète est nécessaire). Elles ne sont ni compressées ni chargées

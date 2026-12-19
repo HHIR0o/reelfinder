@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 from types import SimpleNamespace, ModuleType
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from email.message import Message
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 from core import (reel_url, normalize_results, analyze, continue_analysis, video_from_cdn,
@@ -221,6 +221,7 @@ class CoreTests(unittest.TestCase):
         with patch('core.build_opener') as opener:
             r=opener.return_value.open.return_value.__enter__.return_value
             r.headers=headers
+            r.status=200
             with self.assertRaises(CDNVideoError) as err: video_from_cdn(ROW['videoUrl'])
             self.assertEqual(err.exception.reason,'too_large')
             r.read.assert_not_called()
@@ -232,6 +233,7 @@ class CoreTests(unittest.TestCase):
         with patch('core.MAX_VIDEO',32),patch('core.build_opener') as opener:
             r=opener.return_value.open.return_value.__enter__.return_value
             r.headers=headers
+            r.status=200
             r.read.side_effect=io.BytesIO(original).read
             with self.assertRaises(CDNVideoError) as err: video_from_cdn(ROW['videoUrl'])
             self.assertEqual(err.exception.reason,'too_large')
@@ -257,6 +259,7 @@ class CoreTests(unittest.TestCase):
             with path.open('rb') as original,patch('core.build_opener') as opener:
                 r=opener.return_value.open.return_value.__enter__.return_value
                 r.headers=headers
+                r.status=200
                 r.read.side_effect=original.read
                 video,status=recover_video(ROW)
             self.assertEqual(status,'downloaded_large')
@@ -304,6 +307,117 @@ class CoreTests(unittest.TestCase):
         finally:
             video.close()
         self.assertFalse(path.exists())
+
+    def cdn_response(self, payload, status=200, **extra):
+        r=MagicMock()
+        r.__enter__.return_value=r
+        r.status=status
+        h=Message()
+        h['Content-Type']='video/mp4'
+        h['Content-Length']=str(len(payload))
+        for key,value in extra.items(): h[key.replace('_','-')]=str(value)
+        r.headers=h
+        r.read.side_effect=io.BytesIO(payload).read
+        return r
+
+    def test_cdn_timeout_retries_same_address(self):
+        data=b'0000ftyp0000'+b'x'*200
+        r=self.cdn_response(data)
+        with patch('core.build_opener') as opener,patch('core.time.sleep'):
+            opener.return_value.open.side_effect=[URLError(TimeoutError('private')),r]
+            video=video_from_cdn(ROW['videoUrl'])
+            self.assertEqual(video,(data,'video/mp4'))
+            self.assertEqual(opener.return_value.open.call_count,2)
+            self.assertEqual(opener.return_value.open.call_args_list[1].args[0].full_url,ROW['videoUrl'])
+
+    def test_cdn_resumes_interrupted_transfer_using_if_range(self):
+        data=b'0000ftyp0000'+b'x'*200
+        offset=35
+        first=self.cdn_response(data,ETag='"version1"')
+        first.read.side_effect=[data[:offset],TimeoutError('private')]
+        second=self.cdn_response(data[offset:],status=206,ETag='"version1"',Content_Range=f'bytes {offset}-{len(data)-1}/{len(data)}')
+        with patch('core.build_opener') as opener,patch('core.time.sleep'):
+            opener.return_value.open.side_effect=[first,second]
+            video=video_from_cdn(ROW['videoUrl'])
+            self.assertEqual(video,(data,'video/mp4'))
+            request=opener.return_value.open.call_args_list[1].args[0]
+            self.assertEqual(request.get_header('Range'),f'bytes={offset}-')
+            self.assertEqual(request.get_header('If-range'),'"version1"')
+
+    def test_cdn_no_validator_restarts_without_range(self):
+        data=b'0000ftyp0000'+b'x'*200
+        first=self.cdn_response(data)
+        first.read.side_effect=[data[:35],b'']
+        second=self.cdn_response(data)
+        with patch('core.build_opener') as opener,patch('core.time.sleep'):
+            opener.return_value.open.side_effect=[first,second]
+            self.assertEqual(video_from_cdn(ROW['videoUrl']),(data,'video/mp4'))
+            self.assertIsNone(opener.return_value.open.call_args_list[1].args[0].get_header('Range'))
+
+    def test_cdn_range_ignored_restarts_without_appending(self):
+        data=b'0000ftyp0000'+b'x'*200
+        first=self.cdn_response(data,ETag='"version1"')
+        first.read.side_effect=[data[:35],TimeoutError()]
+        second=self.cdn_response(data,ETag='"version2"')
+        with patch('core.build_opener') as opener,patch('core.time.sleep'):
+            opener.return_value.open.side_effect=[first,second]
+            self.assertEqual(video_from_cdn(ROW['videoUrl']),(data,'video/mp4'))
+
+    def test_cdn_rejects_mismatched_range(self):
+        data=b'0000ftyp0000'+b'x'*200
+        first=self.cdn_response(data,ETag='"version1"')
+        first.read.side_effect=[data[:35],TimeoutError()]
+        second=self.cdn_response(data[40:],status=206,ETag='"version1"',Content_Range=f'bytes 40-{len(data)-1}/{len(data)}')
+        with patch('core.build_opener') as opener,patch('core.time.sleep'):
+            opener.return_value.open.side_effect=[first,second]
+            with self.assertRaises(CDNVideoError) as err: video_from_cdn(ROW['videoUrl'])
+            self.assertEqual(err.exception.reason,'bad_format')
+            second.read.assert_not_called()
+
+    def test_cdn_does_not_retry_forbidden_or_limited(self):
+        for status in (401,403,429):
+            with patch('core.build_opener') as opener,patch('core.time.sleep') as wait:
+                opener.return_value.open.side_effect=HTTPError(ROW['videoUrl'],status,'private',None,None)
+                with self.assertRaises(CDNVideoError) as err: video_from_cdn(ROW['videoUrl'])
+                self.assertEqual(err.exception.reason,'access_denied')
+                opener.return_value.open.assert_called_once()
+                wait.assert_not_called()
+
+    def test_cdn_safe_redirect_and_external_redirect_rejected(self):
+        data=b'0000ftyp0000'+b'x'*200
+        for location,allowed in (('https://b.fbcdn.net/video.mp4',True),('https://evil.example/video',False)):
+            headers=Message();headers['Location']=location
+            with patch('core.build_opener') as opener:
+                opener.return_value.open.side_effect=[HTTPError(ROW['videoUrl'],302,'private',headers,None),self.cdn_response(data)]
+                if allowed:
+                    self.assertEqual(video_from_cdn(ROW['videoUrl']),(data,'video/mp4'))
+                    self.assertEqual(opener.return_value.open.call_args_list[1].args[0].full_url,location)
+                else:
+                    with self.assertRaises(CDNVideoError) as err: video_from_cdn(ROW['videoUrl'])
+                    self.assertEqual(err.exception.reason,'redirect_invalid')
+                    opener.return_value.open.assert_called_once()
+
+    def test_explicit_download_retry_reuses_apify_and_does_not_repeat_text_only_ai(self):
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]) as scrape,patch('core.video_from_cdn',side_effect=CDNVideoError('timeout')),patch('core.gemini_analyze',return_value=EMPTY) as ai:
+            result=analyze(URL,'',None,lambda *_:None)
+            self.assertTrue(result['can_continue'])
+            self.assertTrue(result['retry_download'])
+            self.assertEqual(result['media_status'],'timeout')
+            self.assertNotIn('latestComments',str(result['_resume']['row']))
+            result2=continue_analysis(result['_resume'],lambda *_:None)
+            self.assertFalse(result2['can_continue'])
+            self.assertEqual(result2['media_status'],'timeout')
+            scrape.assert_called_once()
+            ai.assert_called_once()
+
+    def test_explicit_download_retry_recovers_and_analyzes_media(self):
+        with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]) as scrape,patch('core.video_from_cdn',side_effect=[CDNVideoError('network'),VIDEO]),patch('core.extract_media',return_value=MEDIA),patch('core.shazam_scan',return_value=SCAN),patch('core.gemini_analyze',return_value=EMPTY):
+            initial=analyze(URL,'',None,lambda *_:None)
+            self.assertTrue(initial['retry_download'])
+            final=continue_analysis(initial['_resume'],lambda *_:None)
+            self.assertEqual(final['media_status'],'downloaded')
+            self.assertEqual(final['sources']['video'],'analysée')
+            scrape.assert_called_once()
 
     def test_cdn_error_does_not_expose_provider_text(self):
         with patch.dict('os.environ',ENV),patch('core.actor_run',return_value=[ROW]),patch('core.video_from_cdn',side_effect=RuntimeError('sensitive URL and token')),patch('core.gemini_analyze',return_value=EMPTY):

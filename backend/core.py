@@ -5,10 +5,15 @@ import re
 import time
 import unicodedata
 import threading
+import errno
+import ssl
+import socket
+import logging
+from http.client import HTTPException as HTTPClientError, IncompleteRead
 from pathlib import Path
 from urllib.parse import urlsplit, quote, urlencode, urljoin
 from urllib.request import Request, build_opener, HTTPRedirectHandler
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from decimal import Decimal
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from media import DiskVideo, extract_media, shazam_scan
@@ -17,9 +22,13 @@ from access import current, usage_key
 
 MAX_VIDEO = 100 * 1024 * 1024
 MEMORY_VIDEO_LIMIT = 20 * 1024 * 1024
-VIDEO_CHUNK = 256 * 1024
+VIDEO_CHUNK = 64 * 1024
+CDN_TIMEOUT = 60
+CDN_TOTAL_SECONDS = 180
+CDN_RECOVERY_SECONDS = 240
+CDN_ATTEMPTS = 2
 SOURCES = {"description", "texte", "parole", "audio", "metadata", "shazam", "pochette"}
-APP_VERSION = "1.8.2"
+APP_VERSION = "1.8.3"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 GEMINI_USAGE=[]
 USAGE_LOCK=threading.Lock()
@@ -393,6 +402,14 @@ MEDIA_STATUS = {
     "bad_url": "adresse vidéo non prise en charge",
     "bad_format": "fichier vidéo incomplet ou incompatible",
     "unavailable": "téléchargement vidéo indisponible",
+    "timeout": "délai de téléchargement dépassé",
+    "network": "connexion au serveur vidéo interrompue",
+    "interrupted": "transfert vidéo incomplet",
+    "server_error": "serveur vidéo temporairement indisponible",
+    "tls_failed": "connexion HTTPS non valide",
+    "redirect_invalid": "redirection vidéo non autorisée",
+    "http_error": "réponse HTTP vidéo non exploitable",
+    "storage_error": "stockage temporaire indisponible",
     "not_requested": "non demandée",
 }
 
@@ -440,52 +457,185 @@ def video_candidates(row):
     return urls
 
 
-def video_from_cdn(url):
-    """Bound downloads by size and time; spool to disk instead of allocating 100 MiB."""
+TRANSIENT_CDN_ERRORS = {"timeout", "network", "interrupted", "server_error", "unavailable"}
+
+
+def cdn_error_reason(exc):
+    """Classify without publishing exception messages (which can contain signed URLs)."""
+    if isinstance(exc, CDNVideoError):
+        return exc.reason
+    if isinstance(exc, HTTPError):
+        if exc.code in (401,403,429):
+            return "access_denied"
+        if exc.code in (404,410):
+            return "expired"
+        if exc.code in (408,500,502,503,504):
+            return "server_error"
+        return "http_error"
+    cause = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(cause, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(cause, ssl.SSLError):
+        return "tls_failed"
+    if isinstance(cause, IncompleteRead):
+        return "interrupted"
+    if isinstance(cause, OSError) and cause.errno in (errno.ENOSPC,errno.EDQUOT,errno.EACCES,errno.EROFS):
+        return "storage_error"
+    if isinstance(exc, (URLError, OSError, HTTPClientError)):
+        return "network"
+    return "unavailable"
+
+
+def open_cdn(url, headers, deadline):
+    """Follow at most two ordinary HTTPS redirects within Meta's CDN only."""
+    for attempt in range(3):
+        if not valid_video_url(url):
+            raise CDNVideoError("redirect_invalid")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CDNVideoError("timeout")
+        try:
+            return build_opener(NoRedirect()).open(Request(url,headers=headers),
+                                                    timeout=min(CDN_TIMEOUT,remaining))
+        except HTTPError as exc:
+            if exc.code not in (301,302,303,307,308):
+                raise
+            location = exc.headers.get("Location") if exc.headers else None
+            exc.close()
+            if not location or attempt == 2:
+                raise CDNVideoError("redirect_invalid") from None
+            url = urljoin(url,location)
+            if not valid_video_url(url):
+                raise CDNVideoError("redirect_invalid") from None
+    raise CDNVideoError("redirect_invalid")
+
+
+def video_from_cdn(url, *, deadline=None, notify=None):
+    """Use disk-backed downloads, retry only transient errors, and safely resume with If-Range."""
     if not valid_video_url(url):
         raise CDNVideoError("bad_url")
+    log = logging.getLogger("uvicorn.error")
+    notify = notify or (lambda _stage: None)
+    deadline = min(deadline if deadline is not None else float("inf"),
+                   time.monotonic() + CDN_TOTAL_SECONDS)
     directory = TemporaryDirectory(prefix="reelfinder-video-")
     path = Path(directory.name) / "reel.mp4"
     transferred = False
+    validator = None
+    total = None
+    mime = "video/mp4"
     try:
-        with build_opener(NoRedirect()).open(Request(url), timeout=30) as r:
-            mime = r.headers.get_content_type()
-            if mime not in ("video/mp4", "video/quicktime", "application/octet-stream"):
-                raise CDNVideoError("bad_format")
-            length = r.headers.get("Content-Length")
-            expected = int(length) if length and length.isdigit() else None
-            if expected is not None and expected > MAX_VIDEO:
-                raise CDNVideoError("too_large")
-            size = 0
-            deadline = time.monotonic() + 120
-            with path.open("wb") as target:
-                while True:
-                    if time.monotonic() > deadline:
-                        raise CDNVideoError("unavailable")
-                    chunk = r.read(min(VIDEO_CHUNK, MAX_VIDEO + 1 - size))
-                    if not chunk:
-                        break
-                    size += len(chunk)
-                    if size > MAX_VIDEO:
+        for attempt in range(CDN_ATTEMPTS):
+            size = path.stat().st_size if path.exists() else 0
+            resume = bool(size and validator and total is not None and size<total)
+            if not resume:
+                size, total, validator = 0, None, None
+            headers = {"Accept-Encoding":"identity"}
+            if resume:
+                headers.update({"Range":f"bytes={size}-","If-Range":validator})
+            if attempt:
+                notify("Reprise du téléchargement vidéo…" if resume else "Nouvelle tentative de téléchargement vidéo…")
+            log.info("ReelFinder CDN attempt=%d resume=%s bytes=%d",attempt+1,resume,size)
+            try:
+                with open_cdn(url,headers,deadline) as r:
+                    status = r.status
+                    mime = r.headers.get_content_type()
+                    if mime not in ("video/mp4", "video/quicktime", "application/octet-stream"):
+                        raise CDNVideoError("bad_format")
+                    length = r.headers.get("Content-Length")
+                    length = int(length) if length and length.isdigit() else None
+                    etag = r.headers.get("ETag")
+                    received_validator = etag if etag and not etag.startswith("W/") else r.headers.get("Last-Modified")
+                    encoding = r.headers.get("Content-Encoding","identity").lower()
+                    if encoding not in ("","identity"):
+                        raise CDNVideoError("bad_format")
+                    if status == 206:
+                        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",r.headers.get("Content-Range",""))
+                        if not match:
+                            raise CDNVideoError("bad_format")
+                        start,end,reported_total = map(int,match.groups())
+                        if (start != size or start>end or end>=reported_total
+                            or (length is not None and length!=end-start+1)
+                            or (resume and total!=reported_total)
+                            or (resume and received_validator and validator!=received_validator)):
+                            raise CDNVideoError("bad_format")
+                        total = reported_total
+                        expected_size = end+1
+                    elif status == 200:
+                        # If the CDN ignored Range or the representation changed, restart from zero.
+                        size = 0
+                        total = length
+                        validator = None
+                        expected_size = length
+                    else:
+                        raise CDNVideoError("http_error")
+                    if total is not None and total > MAX_VIDEO:
                         raise CDNVideoError("too_large")
-                    target.write(chunk)
-            with path.open("rb") as source:
-                header = source.read(12)
-            if len(header) < 12 or header[4:8] != b"ftyp" or (expected is not None and expected != size):
-                raise CDNVideoError("bad_format")
-        mime = "video/quicktime" if mime == "video/quicktime" else "video/mp4"
-        if size <= MEMORY_VIDEO_LIMIT:
-            return path.read_bytes(), mime
-        result = DiskVideo(directory,path,mime,size)
-        transferred = True
-        return result
+                    if received_validator:
+                        validator = received_validator
+                    last_update = time.monotonic()
+                    with path.open("ab" if size else "wb") as target:
+                        while True:
+                            if time.monotonic() > deadline:
+                                raise CDNVideoError("timeout")
+                            try:
+                                chunk = r.read(min(VIDEO_CHUNK, MAX_VIDEO + 1 - size))
+                            except IncompleteRead as exc:
+                                # Keep only bytes actually received from this validated representation.
+                                chunk = exc.partial
+                                if size+len(chunk)>MAX_VIDEO:
+                                    raise CDNVideoError("too_large") from None
+                                if expected_size is not None and size+len(chunk)>expected_size:
+                                    raise CDNVideoError("bad_format") from None
+                                target.write(chunk)
+                                size += len(chunk)
+                                raise CDNVideoError("interrupted") from None
+                            if not chunk:
+                                break
+                            size += len(chunk)
+                            if size > MAX_VIDEO:
+                                raise CDNVideoError("too_large")
+                            if expected_size is not None and size > expected_size:
+                                raise CDNVideoError("bad_format")
+                            target.write(chunk)
+                            now = time.monotonic()
+                            if now-last_update>=5:
+                                total_text=f" / {total/1024/1024:.1f} Mo" if total is not None else ""
+                                notify(f"Téléchargement vidéo : {size/1024/1024:.1f} Mo{total_text}")
+                                last_update=now
+                    if (expected_size is not None and size!=expected_size) or (total is not None and size!=total):
+                        raise CDNVideoError("interrupted")
+                with path.open("rb") as source:
+                    header=source.read(12)
+                if len(header)<12 or header[4:8]!=b"ftyp":
+                    raise CDNVideoError("bad_format")
+                mime = "video/quicktime" if mime == "video/quicktime" else "video/mp4"
+                log.info("ReelFinder CDN status=downloaded bytes=%d attempts=%d",size,attempt+1)
+                if size<=MEMORY_VIDEO_LIMIT:
+                    return path.read_bytes(),mime
+                result=DiskVideo(directory,path,mime,size)
+                transferred=True
+                return result
+            except (CDNVideoError,HTTPError,URLError,OSError,HTTPClientError) as exc:
+                reason=cdn_error_reason(exc)
+                code=exc.code if isinstance(exc,HTTPError) else None
+                if isinstance(exc,HTTPError):
+                    exc.close()
+                received=path.stat().st_size if path.exists() else 0
+                log.info("ReelFinder CDN status=%s http=%s bytes=%d attempt=%d",reason,code,received,attempt+1)
+                if reason not in TRANSIENT_CDN_ERRORS or attempt+1>=CDN_ATTEMPTS or time.monotonic()>=deadline:
+                    raise CDNVideoError(reason) from None
+                # A server error to the Range request is not an invitation to bypass a restriction.
+                # A retry is only for transient transport / 5xx failures on this exact URL.
+                time.sleep(min(1,max(0,deadline-time.monotonic())))
+        raise CDNVideoError("unavailable")
     finally:
         if not transferred:
             directory.cleanup()
 
 
-def recover_video(row):
-    """A bounded attempt using only URLs supplied by the existing collection."""
+def recover_video(row, notify=None):
+    """Bound retries to the explicit media links in one Apify result; never repeat collection."""
     candidates = video_candidates(row)
     if not candidates:
         return None, "not_provided"
@@ -493,28 +643,26 @@ def recover_video(row):
     if not valid:
         return None, "bad_url"
     failures = []
+    deadline=time.monotonic()+CDN_RECOVERY_SECONDS
     for url in valid[:3]:
-        try:
-            video = video_from_cdn(url)
-            return video, "downloaded_large" if isinstance(video, DiskVideo) else "downloaded"
-        except CDNVideoError as exc:
-            failures.append(exc.reason)
-        except HTTPError as exc:
-            if exc.code in (401, 403, 429):
-                # Respect an access restriction or rate limit; do not try to evade it.
-                return None, "access_denied"
-            failures.append("expired" if exc.code in (404,410) else "unavailable")
-            # No redirects or repeated attempts through a different endpoint.
-            if exc.code not in (404,410):
-                break
-        except Exception:
-            failures.append("unavailable")
+        if time.monotonic()>=deadline:
+            failures.append("timeout")
             break
-    # Prefer the most actionable reason if multiple encodings were unusable.
-    for reason in ("too_large", "bad_format", "expired", "bad_url", "unavailable"):
+        try:
+            video=video_from_cdn(url,deadline=deadline,notify=notify)
+            return video, "downloaded_large" if isinstance(video, DiskVideo) else "downloaded"
+        except Exception as exc:
+            reason=cdn_error_reason(exc)
+            failures.append(reason)
+            # Never attempt another endpoint after a denial, throttling or unsafe redirect/TLS.
+            if reason in ("access_denied","redirect_invalid","tls_failed","storage_error","http_error"):
+                return None,reason
+            if reason=="unavailable":
+                break
+    for reason in ("timeout","network","interrupted","server_error","too_large","bad_format","expired","bad_url","unavailable"):
         if reason in failures:
-            return None, reason
-    return None, "unavailable"
+            return None,reason
+    return None,"unavailable"
 
 
 PROMPT = """Tu extrais uniquement les morceaux réellement présentés, affichés ou explicitement nommés
@@ -742,7 +890,7 @@ def continue_analysis(state, progress, inspect=None):
     """Run the previously omitted full-video pass; retain all earlier confirmed tracks."""
     if state.get("quick"):
         return analyze(state["url"],state["manual_description"],state["video"],progress,inspect,
-                       mode="smart",initial=state)
+                       mode=state.get("retry_mode","smart"),initial=state)
     tracks = state["tracks"]
     albums = state.get("albums",[])
     sources = dict(state["sources"])
@@ -848,8 +996,9 @@ def analyze(url, manual_description, manual_video, progress, inspect=None, *, mo
     if video:
         sources["download"] = "imported_large" if isinstance(video, DiskVideo) else "imported"
     elif row:
+        sources["download"]="pending"
         progress("Récupération de la vidéo pour vérifier les autres morceaux", sources)
-        video, sources["download"] = recover_video(row)
+        video, sources["download"] = recover_video(row, lambda stage: progress(stage,sources))
     audio, frames, partial, sample_info = None, [], False, {}
     if video:
         try:
@@ -891,7 +1040,8 @@ def analyze(url, manual_description, manual_video, progress, inspect=None, *, mo
     # One multimodal request saves request quota. Always inspect the sampled visuals when available,
     # including when Instagram has already disclosed a song. Only explicit presenter/visual names are accepted.
     completion, ai_failed = False, False
-    if audio or frames or details["description"] or details["description_fournie"]:
+    retry_download=bool(initial and initial.get("retry_download"))
+    if audio or frames or ((details["description"] or details["description_fournie"]) and not (retry_download and not video)):
         progress("Analyse des images, de la parole et de la description", sources)
         try:
             data = ai_data(details, tracks)
@@ -925,5 +1075,16 @@ def analyze(url, manual_description, manual_video, progress, inspect=None, *, mo
             extra = "Vidéo complète non analysée. Tu peux poursuivre pour vérifier les passages manquants."
             return make_result(tracks, sources, warnings + [extra], state, albums,pause)
         return continue_analysis(state, progress, inspect)
+    if (not retry_download and sources["download"] in TRANSIENT_CDN_ERRORS
+        and any(valid_video_url(u) for u in video_candidates(row))):
+        # Keep only the explicit media links, not comments or the full provider response.
+        resume={"quick":True,"retry_download":True,"retry_mode":mode,"url":url,
+                "manual_description":manual_description,"video":None,
+                "row":{"videoVersions":[{"url":u} for u in video_candidates(row) if valid_video_url(u)][:3]},
+                "tracks":tracks,"albums":albums,"sources":sources,"warnings":warnings,"details":details}
+        result=make_result(tracks,sources,warnings,resume,albums,pause)
+        result["remaining"]=["Téléchargement et analyse de la vidéo"]
+        result["retry_download"]=True
+        return result
     return make_result(tracks, sources, warnings, albums=albums,pause=pause)
 

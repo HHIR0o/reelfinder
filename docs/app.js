@@ -9,7 +9,7 @@ const MODES={quick:"Rapide",smart:"Intelligent",deep:"Approfondi"};
 const DEFAULT_BACKEND = window.REEL_CONFIG?.backend || "";
 let vaultSession=null, pendingAccess=null, unlockedOnce=false;
 const settings=()=>({backend:DEFAULT_BACKEND,code:vaultSession?.data.token||"",gemini:vaultSession?.data.gemini||"",apify:vaultSession?.data.apify||"",free:!!vaultSession?.data.free,role:vaultSession?.data.role||""});
-const MEDIA_LABELS = {pending:"en attente",downloaded:"vidéo reçue",downloaded_large:"vidéo volumineuse reçue",imported:"vidéo importée",imported_large:"vidéo volumineuse importée",not_provided:"aucun lien vidéo fourni par Apify",no_item:"publication non récupérée par Apify",collection_failed:"collecte Instagram indisponible",collection_disabled:"collecte Instagram désactivée",access_denied:"accès au fichier refusé ou limité",expired:"lien expiré ou introuvable",too_large:"vidéo supérieure à 100 Mo",bad_url:"adresse non prise en charge",bad_format:"fichier incomplet ou incompatible",unavailable:"téléchargement indisponible",not_requested:"non demandée"};
+const MEDIA_LABELS = {pending:"en attente",downloaded:"vidéo reçue",downloaded_large:"vidéo volumineuse reçue",imported:"vidéo importée",imported_large:"vidéo volumineuse importée",not_provided:"aucun lien vidéo fourni par Apify",no_item:"publication non récupérée par Apify",collection_failed:"collecte Instagram indisponible",collection_disabled:"collecte Instagram désactivée",access_denied:"accès au fichier refusé ou limité",expired:"lien expiré ou introuvable",too_large:"vidéo supérieure à 100 Mo",bad_url:"adresse non prise en charge",bad_format:"fichier incomplet ou incompatible",unavailable:"téléchargement indisponible",timeout:"délai de téléchargement dépassé",network:"connexion au serveur vidéo interrompue",interrupted:"transfert vidéo incomplet",server_error:"serveur vidéo temporairement indisponible",tls_failed:"connexion HTTPS non valide",redirect_invalid:"redirection vidéo non autorisée",http_error:"réponse HTTP vidéo non exploitable",storage_error:"stockage temporaire indisponible",not_requested:"non demandée"};
 const SOURCE_NAMES = {metadata:"Audio Instagram",description:"Description",download:"Récupération vidéo",fingerprint:"ShazamIO",sample:"Images / parole",video:"Vidéo complète",catalog:"Catalogue musical"};
 const SOURCE_LABELS = {description:"description",texte:"texte à l'écran",parole:"paroles du présentateur",audio:"son",commentaire:"ancienne source",metadata:"audio crédité sur Instagram",shazam:"empreinte ShazamIO",pochette:"pochette d’album"};
 const create = (tag, cls, value) => {const e=document.createElement(tag);if(cls)e.className=cls;if(value!==undefined)e.textContent=value;return e;};
@@ -240,11 +240,11 @@ function renderResult(result, url, id=null){
     inspection.append(summary,body);panel.append(inspection);
   }
   if(id&&result.can_continue===true&&Array.isArray(result.remaining)&&result.remaining.length&&Number(result.continue_until)*1000>Date.now()){
-    const btn=create("button","secondary continue-btn","Continuer à analyser");
+    const btn=create("button","secondary continue-btn",result.retry_download?"Réessayer le téléchargement":"Continuer à analyser");
     btn.type="button";btn.onclick=()=>continueResult(id,url,result,btn);panel.append(btn);
-    panel.append(create("p","muted small","Étape restante : "+result.remaining.join(", ")+"."));
+    panel.append(create("p","muted small",result.retry_download?"Réutilise le lien vidéo déjà récupéré, sans nouvelle collecte Apify.":"Étape restante : "+result.remaining.join(", ")+"."));
   }
-  if(inaccessible||(result.media_status&&["not_provided","no_item","collection_failed","access_denied","expired","too_large","bad_url","bad_format","unavailable"].includes(result.media_status))){
+  if(inaccessible||(result.media_status&&["not_provided","no_item","collection_failed","access_denied","expired","too_large","bad_url","bad_format","unavailable","timeout","network","interrupted","server_error","tls_failed","redirect_invalid","http_error","storage_error"].includes(result.media_status))){
     const upload=create("button","secondary continue-btn","Importer la vidéo pour l’analyser");upload.type="button";
     upload.onclick=()=>{tab("analyse");$("manual").open=true;if($("analysis-mode").value==="quick")$("analysis-mode").value="smart";message($("form-message"),"Sélectionne la vidéo MP4/MOV (100 Mo maximum). Laisse le champ du lien vide pour éviter une nouvelle collecte Apify.");$("manual").scrollIntoView({behavior:"smooth",block:"center"});$("video").focus();};
     panel.append(upload);
