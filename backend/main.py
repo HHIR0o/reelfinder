@@ -39,7 +39,7 @@ def authorize(authorization):
 @app.get("/")
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "ReelFinder"}
+    return {"status": "ok", "service": "ReelFinder", "analysis": "smart-v1"}
 
 @app.get("/api/config")
 def config(authorization: str = Header(default="")):

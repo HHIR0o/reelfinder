@@ -32,7 +32,9 @@ dans les variables d'environnement Render. Sur https://aistudio.google.com/api-k
 créer une clé dans un projet éligible à l'offre gratuite, sans activer de facturation.
 Si Apify est utilisé, rester sur son offre gratuite sans facturation supplémentaire,
 vérifier que la méthode de collecte est autorisée par Instagram, puis ajouter le token.
-Le backend limite chaque Actor à 0,15 USD et 30 commentaires ; les crédits gratuits
+Le backend limite chaque Actor à 0,15 USD et recherche d'abord 5 commentaires puis
+10 au maximum si nécessaire ; le second appel peut récupérer à nouveau les cinq premiers.
+Les crédits gratuits
 peuvent être épuisés, et les services tiers peuvent changer de conditions.
 Il vérifie le plan Apify Free et le plafond mensuel de 5 USD avant chaque appel,
 et bloque l'analyse Gemini tant que GEMINI_FREE_CONFIRMED=true n'a pas été
@@ -67,12 +69,19 @@ Pour un essai réel, utiliser un Reel public dont on connaît déjà les titres 
 3. cliquer Spotify et vérifier les titres ; les liens sont des recherches et ne garantissent pas la fiche exacte.
 4. contrôler la bibliothèque, le marquage et l'export.
 
+L'analyse intelligente privilégie le titre audio nommé dans les métadonnées Instagram
+(notamment musicInfo.song_name et musicInfo.artist_name), puis la description et les
+commentaires inclus dans la première extraction. Elle télécharge la vidéo uniquement
+si les indices ne suffisent pas, puis recherche 5 commentaires et jusqu'à 10 au besoin.
+Elle peut manquer des titres supplémentaires lorsque les indices semblent complets.
 Le backend utilise l'oEmbed officiel pour la description lorsqu'elle est disponible,
 et une intégration facultative de l'Actor Apify Instagram Scraper pour les données
 publiques. Les commentaires et les réponses peuvent être partiels et Instagram
 peut bloquer l'accès. Gemini traite l'audio, le texte vidéo et le contexte, mais ne
-remplace pas un moteur d'empreintes musicales ; les résultats basés uniquement sur
-le son sont marqués incertains. Aucun résultat n'est simulé en mode réel.
+remplace pas un moteur d'empreintes musicales ; les suppositions fondées uniquement sur
+le son ne sont pas ajoutées aux résultats. Le crédit audio Instagram est conservé sans
+modification par Gemini, mais ne garantit pas la disponibilité du titre sur Spotify.
+Aucun résultat n'est simulé en mode réel.
 
 Render Free peut se mettre en veille (~1 minute de réveil). Les jobs sont temporaires
 en mémoire, un redémarrage les perd. La PWA reprend le suivi d'un job en cours à
