@@ -66,6 +66,8 @@ function safeTrack(t){
     apple_embed_url:ReelLibrary.appleEmbed(t.apple_embed_url),
     catalog_status:["verified","unmatched","unavailable","unknown_artist","pending"].includes(t.catalog_status)?t.catalog_status:"pending",
     catalog_source:typeof t.catalog_source==="string"?t.catalog_source.slice(0,40):"",spotify_source:typeof t.spotify_source==="string"?t.spotify_source.slice(0,40):"",
+    catalog_artists:Array.isArray(t.catalog_artists)?[...new Set(t.catalog_artists.filter(x=>typeof x==="string"&&x.trim()).map(x=>x.trim().slice(0,180)))].slice(0,12):[],
+    album_hint:typeof t.album_hint==="string"?t.album_hint.trim().slice(0,180):"",
     catalog_checked:Math.max(0,Number(t.catalog_checked)||0),
     genres:Array.isArray(t.genres)?[...new Set(t.genres.filter(g=>typeof g==="string"&&g.trim()).map(g=>g.trim().slice(0,60)))].slice(0,10):[],
     agreement:Math.max(0,Math.min(5,Number(t.agreement)||0)),source_conflict:!!t.source_conflict,
@@ -110,7 +112,7 @@ function trackEl(t, controls){
   const box=create("article","track"), left=create("div");
   const saved=controls?t:library.find(x=>ReelLibrary.sameTrack(x,t));
   const resolved={...t,spotify_url:spotify(saved||{})||spotify(t),apple_embed_url:ReelLibrary.appleEmbed(saved?.apple_embed_url)||ReelLibrary.appleEmbed(t.apple_embed_url)};
-  left.append(create("div","song",t.title),create("div","artist",t.artist||"Artiste non confirmé"));
+  left.append(create("div","song",t.title),create("div","artist",(saved?.catalog_artists?.length?saved.catalog_artists.join(", "):t.catalog_artists?.length?t.catalog_artists.join(", "):t.artist)||"Artiste non confirmé"));
   const heard=t.sources.some(s=>["shazam","metadata","audio"].includes(s)), presented=t.sources.some(s=>["texte","description","parole"].includes(s));
   if(heard||presented)left.append(create("div","track-role",heard&&presented?"Audio et morceau présenté":heard?"Audio du Reel":"Morceau présenté"));
   box.append(left);
@@ -119,7 +121,7 @@ function trackEl(t, controls){
   a.href=direct||ReelLibrary.spotifySearch(t);a.target="_blank";a.rel="noopener noreferrer";
   a.setAttribute("aria-label",(direct?"Ouvrir le morceau ":"Rechercher ")+t.title+" sur Spotify");box.append(a);
   const flags=create("div","track-flags");
-  if(t.catalog_status==="verified")flags.append(create("span","mini-tag verified","Catalogue vérifié"));
+  if((saved?.catalog_status||t.catalog_status)==="verified")flags.append(create("span","mini-tag verified","Catalogue vérifié"));
   else if(t.catalog_status==="unmatched")flags.append(create("span","mini-tag","Non trouvé au catalogue"));
   else if(t.catalog_status==="unknown_artist")flags.append(create("span","mini-tag","Artiste à vérifier"));
   else if(t.catalog_status==="unavailable")flags.append(create("span","mini-tag","Catalogue indisponible"));
@@ -128,7 +130,9 @@ function trackEl(t, controls){
   if(t.genres?.length)flags.append(create("span","mini-tag",t.genres.join(" · ")));
   if(flags.childElementCount)left.append(flags);
   const meta=create("div","track-meta"), details=create("details"), summary=create("summary",null,(t.confidence==="incertaine"?"À vérifier":"Confiance "+t.confidence)+" · "+(t.sources.map(s=>SOURCE_LABELS[s]).join(", ")||"source inconnue"));
-  details.append(summary,create("p",null,t.evidence||"Lien de recherche Spotify, non vérifié dans le catalogue."));meta.append(details);box.append(meta);
+  details.append(summary,create("p",null,t.evidence||"Lien de recherche Spotify, non vérifié dans le catalogue."));
+  const credited=saved?.catalog_artists?.length?saved.catalog_artists:t.catalog_artists;
+  if(credited?.length&&ReelLibrary.normalize(credited.join(", "))!==ReelLibrary.normalize(t.artist))details.append(create("p","small","Crédit détecté : "+(t.artist||"artiste inconnu")));meta.append(details);box.append(meta);
   const actions=create("div","track-actions");
   const player=ReelLibrary.preview(resolved);
   if(player)actions.append(previewButton(box,t,player));
@@ -136,6 +140,7 @@ function trackEl(t, controls){
     const fav=create("button",saved.favorite?"marked":"",saved.favorite?"★ Favori":"☆ Favori");fav.type="button";fav.setAttribute("aria-pressed",String(saved.favorite));fav.onclick=async()=>{saved.favorite=!saved.favorite;fav.textContent=saved.favorite?"★ Favori":"☆ Favori";fav.classList.toggle("marked",saved.favorite);fav.setAttribute("aria-pressed",String(saved.favorite));await persist();if(controls)renderLibrary();};actions.append(fav);
   }
   if(controls){
+    if(t.artist&&!direct){const verify=create("button",null,"Vérifier Spotify");verify.type="button";verify.onclick=()=>verifyTracks([t]);actions.append(verify);}
     const marked=create("button",t.added?"marked":"",t.added?"✓ Déjà ajouté":"Marquer comme ajouté");marked.type="button";marked.onclick=async()=>{t.added=!t.added;await persist();renderLibrary();};actions.append(marked);
     if(t.origins[0]){const link=create("a",null,"Reel d’origine ↗");link.href=t.origins[0];link.target="_blank";link.rel="noopener noreferrer";actions.append(link);}
     const del=create("button",null,"Supprimer");del.type="button";del.onclick=async()=>{if(confirm("Supprimer ce morceau de ta bibliothèque ?")){library=library.filter(x=>x!==t);await persist();renderLibrary();}};actions.append(del);
@@ -277,7 +282,7 @@ function refreshSelect(select,values,placeholder,unknown=false){
 function renderLibrary(){
   if(activePreview?.button.closest("#library-list"))closePreview();
   $("library-count").textContent=library.length+" morceau"+(library.length===1?" enregistré":"x enregistrés");
-  refreshSelect($("artist-filter"),library.map(t=>t.artist),"Tous les artistes");
+  refreshSelect($("artist-filter"),library.flatMap(t=>ReelLibrary.artistsOf(t)),"Tous les artistes");
   refreshSelect($("genre-filter"),library.flatMap(t=>t.genres||[]),"Tous les styles",library.some(t=>!t.genres?.length));
   const search=$("search").value, list=$("library-list");list.replaceChildren();
   const visible=ReelLibrary.filterTracks(library,{search,filter,artist:$("artist-filter").value,genre:$("genre-filter").value});
@@ -296,18 +301,19 @@ $("duplicates").onclick=()=>{
   for(const g of ambiguous.slice(0,20))panel.append(create("p","small",g[0].title+" — "+g.map(t=>t.artist||"Artiste inconnu").join(" / ")+" (non fusionnés automatiquement)"));
   if(!count&&!ambiguous.length)panel.append(create("p","small","Aucun doublon détecté."));
 };
-$("verify-library").onclick=async()=>{
-  if(catalogBusy||busy){message($("library-status"),"Attends la fin de l'analyse en cours.",true);return;}
-  const pending=library.filter(t=>t.artist&&(!spotify(t)||t.catalog_status!=="verified"||!t.genres?.length)).sort((a,b)=>(a.catalog_checked||0)-(b.catalog_checked||0));
+async function verifyTracks(pending){
+  if(catalogBusy||busy){message($("library-status"),"Attends la fin de l’analyse en cours.",true);return;}
   if(!pending.length){message($("library-status"),"Tous les morceaux avec artiste sont déjà vérifiés.");return;}
   catalogBusy=true;$("verify-library").disabled=true;
   try{
-    const batch=pending.slice(0,6);message($("library-status"),"Vérification de "+batch.length+" morceau(x)…");
-    const data=await req("/api/catalog",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({tracks:batch.map(t=>({title:t.title,artist:t.artist}))})});
-    data.tracks.forEach((value,i)=>{if(batch[i]&&keyOf(batch[i])===keyOf(value)){const clean=safeTrack({...batch[i],...value,spotify_url:spotify(value)||spotify(batch[i]),apple_embed_url:ReelLibrary.appleEmbed(value.apple_embed_url)||batch[i].apple_embed_url,genres:value.genres?.length?value.genres:batch[i].genres});Object.assign(batch[i],clean);}});
+    // Bounded batches leave enough time for several catalogue lookups per title.
+    const batch=pending.slice(0,3);message($("library-status"),"Vérification de "+batch.length+" morceau(x)…");
+    const data=await req("/api/catalog",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({tracks:batch.map(t=>({title:t.title,artist:t.artist,album_hint:t.album_hint||""}))})});
+    data.tracks.forEach((value,i)=>{if(batch[i]&&keyOf(batch[i])===keyOf(value)){const clean=safeTrack({...batch[i],...value,spotify_url:spotify(value)||spotify(batch[i]),apple_embed_url:ReelLibrary.appleEmbed(value.apple_embed_url)||batch[i].apple_embed_url,genres:value.genres?.length?value.genres:batch[i].genres,catalog_artists:value.catalog_artists?.length?value.catalog_artists:batch[i].catalog_artists});Object.assign(batch[i],clean);}});
     await persist();renderLibrary();message($("library-status"),"Vérification terminée · "+data.tracks.filter(t=>spotify(t)).length+" lien(s) direct(s). "+Math.max(0,pending.length-batch.length)+" autre(s) morceau(x) en attente.");
   }catch(e){message($("library-status"),e.message,true);}finally{catalogBusy=false;$("verify-library").disabled=false;runQueue();}
-};
+}
+$("verify-library").onclick=()=>verifyTracks(library.filter(t=>t.artist&&(!spotify(t)||t.catalog_status!=="verified"||!t.genres?.length)).sort((a,b)=>(a.catalog_checked||0)-(b.catalog_checked||0)));
 document.querySelectorAll("[data-filter]").forEach(b=>b.onclick=()=>{filter=b.dataset.filter;document.querySelectorAll("[data-filter]").forEach(x=>x.classList.toggle("active",x===b));renderLibrary();});
 function renderCredits(){
   const c=lastCredits||{};

@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from core import analyze, continue_analysis, reel_url, MAX_VIDEO, GEMINI_MODEL, APP_VERSION, apify_free_status, gemini_usage, words, quota_pause
 from catalog import enrich_tracks
+from credits import equivalent_artists
 from pydantic import BaseModel
 
 app = FastAPI(title="ReelFinder", docs_url=None, redoc_url=None, openapi_url=None)
@@ -105,7 +106,7 @@ def worker(id_, url=None, description="", video=None, state=None, mode="smart"):
                 for source in track["sources"]:
                     groups.add("empreinte" if source in ("shazam","audio") else "visuel" if source in ("texte","pochette") else source)
                 track["agreement"]=len(groups)
-                track["source_conflict"]=track.get("evidence","").startswith("Artistes proposés contradictoires") or any(words(other["title"])==words(track["title"]) and words(other["artist"]) and words(track["artist"]) and words(other["artist"])!=words(track["artist"]) for other in tracks)
+                track["source_conflict"]=track.get("evidence","").startswith("Artistes proposés contradictoires") or any(words(other["title"])==words(track["title"]) and words(other["artist"]) and words(track["artist"]) and not equivalent_artists(other["artist"],track["artist"]) and not (other.get("mbid") and other.get("mbid")==track.get("mbid")) and not (other.get("spotify_url") and other.get("spotify_url")==track.get("spotify_url")) for other in tracks)
             result["sources"]["catalog"]=f'{sum(t.get("catalog_status")=="verified" for t in tracks)}/{len(tracks)} titre(s) vérifié(s) · {sum(bool(t.get("spotify_url")) for t in tracks)} lien(s) Spotify'
         else:
             result["sources"]["catalog"]="aucun titre à vérifier"
@@ -218,7 +219,8 @@ def verify_catalogue(batch: CatalogBatch, authorization: str = Header(default=""
         artist=t.get("artist","")
         if not isinstance(title,str) or not isinstance(artist,str) or not 1<=len(title.strip())<=180 or len(artist)>180:
             raise HTTPException(400,"Titre ou artiste invalide.")
-        tracks.append({"title":title.strip(),"artist":artist.strip()})
+        album=t.get("album_hint","")
+        tracks.append({"title":title.strip(),"artist":artist.strip(),"album_hint":album.strip()[:180] if isinstance(album,str) else ""})
     return {"tracks":enrich_tracks(tracks,limit=6)}
 
 @app.get("/api/jobs/{job_id}")

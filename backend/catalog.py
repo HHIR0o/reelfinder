@@ -5,10 +5,10 @@ import json
 import re
 import threading
 import time
-import unicodedata
 from urllib.parse import urlencode, urlsplit, parse_qs
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
+from credits import fold, artist_parts, split_title, record_score, plain_score, groups_for_record
 
 MB = "https://musicbrainz.org/ws/2"
 LB = "https://labs.api.listenbrainz.org/spotify-id-from-mbid/json"
@@ -20,11 +20,6 @@ LAST = {}
 BLOCKED = {}
 MBID = re.compile(r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$", re.I)
 SPOTIFY_ID = re.compile(r"^[A-Za-z0-9]{22}$")
-
-
-def fold(value):
-    value = unicodedata.normalize("NFKD", str(value or "")).casefold()
-    return "".join(c for c in value if c.isalnum() and not unicodedata.combining(c))
 
 
 def spotify_track_url(value):
@@ -76,17 +71,40 @@ def get_json(url):
 
 
 def artist_matches(record, artist):
-    credits = record.get("artist-credit") or []
-    complete = "".join(str(x.get("name") or x.get("artist", {}).get("name") or "") + str(x.get("joinphrase") or "") for x in credits if isinstance(x,dict))
-    names = [complete] + [str(x.get("name") or x.get("artist", {}).get("name") or "") for x in credits if isinstance(x,dict)]
-    return fold(artist) in {fold(n) for n in names if n}
+    return bool(record_score(record, record.get("title"), artist))
 
 
 def musicbrainz_candidates(payload, title, artist):
     rows = payload.get("recordings", []) if isinstance(payload,dict) else []
-    return [r for r in rows if isinstance(r,dict) and fold(r.get("title")) == fold(title)
-            and artist_matches(r,artist) and MBID.fullmatch(str(r.get("id","")))]
+    return [r for r in rows if isinstance(r,dict) and record_score(r,title,artist)
+            and MBID.fullmatch(str(r.get("id","")))]
 
+
+def recording_query(title, artist):
+    esc = lambda s: str(s).replace("\\", "\\\\").replace('"', '\\"')
+    base, guests = split_title(title)
+    names = list(dict.fromkeys([artist] + artist_parts(artist) + guests))[:10]
+    fields = [f'artist:"{esc(artist)}"']
+    for name in names:
+        fields.extend(f'{field}:"{esc(name)}"' for field in ("artistname", "creditname"))
+    return f'recording:"{esc(base)}" AND (' + " OR ".join(fields) + ")"
+
+
+def special_version(record):
+    return bool(re.search(r"\b(live|remix|demo|karaoke|instrumental|acoustic|edit|alternate|remaster(?:ed)?)\b", record.get("disambiguation",""),re.I))
+
+
+def release_names(record, hint=""):
+    releases = [x for x in record.get("releases",[]) if isinstance(x,dict) and x.get("title") and x.get("status","Official")=="Official"]
+    releases.sort(key=lambda x:(fold(x["title"])!=fold(hint) if hint else False, x.get("date") or "9999", x.get("release-group",{}).get("primary-type")!="Album"))
+    return list(dict.fromkeys(x["title"] for x in releases))
+
+
+def metadata_mapping(title, artist, album, confirmed=None):
+    if not album:
+        return ""
+    data = get_json(LB_METADATA+"?"+urlencode({"artist_name":artist,"track_name":title,"release_name":album}))
+    return lb_mapping(data,title=title,artist=artist,album=album,confirmed=confirmed)
 
 def direct_relation(recording):
     for relation in recording.get("relations", []):
@@ -97,7 +115,7 @@ def direct_relation(recording):
     return ""
 
 
-def lb_mapping(payload, mbid="", *, title="", artist=""):
+def lb_mapping(payload, mbid="", *, title="", artist="", album="", confirmed=None):
     # Dataset returns rows for the requested recording MBID. Ignore mismatched
     # recording identifiers and accept only a syntactically valid track ID.
     rows = payload if isinstance(payload,list) else [payload] if isinstance(payload,dict) else []
@@ -106,7 +124,9 @@ def lb_mapping(payload, mbid="", *, title="", artist=""):
             continue
         if mbid and row.get("recording_mbid") and str(row["recording_mbid"]).lower()!=mbid.lower():
             continue
-        if title and (fold(row.get("track_name"))!=fold(title) or fold(row.get("artist_name"))!=fold(artist)):
+        if title and not plain_score(title,artist,row.get("track_name"),row.get("artist_name"),confirmed):
+            continue
+        if album and row.get("release_name") and fold(row["release_name"])!=fold(album):
             continue
         values=row.get("spotify_track_ids")
         if not isinstance(values,list):
@@ -135,14 +155,12 @@ def catalog_lookup(title, artist, album_hint=""):
         return {"catalog_status":"unknown_artist","genres":[],"spotify_url":""}
     key=(fold(title),fold(artist),fold(album_hint))
     cached=CACHE.get(key)
-    if cached and time.time()-cached[0]<7*86400:
+    if cached and time.time()-cached[0]<(7*86400 if cached[1].get("spotify_url") else 3600):
         return dict(cached[1])
     out={"catalog_status":"unmatched","genres":[],"spotify_url":""}
     try:
-        esc=lambda s: s.replace("\\","\\\\").replace('"','\\"')
-        query=f'recording:"{esc(title)}" AND artist:"{esc(artist)}"'
         try:
-            data=get_json(MB+"/recording?"+urlencode({"query":query,"fmt":"json","limit":12}))
+            data=get_json(MB+"/recording?"+urlencode({"query":recording_query(title,artist),"fmt":"json","limit":25}))
             rows=musicbrainz_candidates(data,title,artist)
         except Exception:
             rows=[]
@@ -152,11 +170,16 @@ def catalog_lookup(title, artist, album_hint=""):
             if matching:
                 rows=matching
         if rows:
-            # Prefer the original recording over explicitly named live/remix versions.
-            rows.sort(key=lambda r:(bool(re.search(r"\b(live|remix|demo|karaoke|instrumental)\b",r.get("disambiguation",""),re.I)), -int(r.get("score") or 0)))
-            r=rows[0]; mbid=r["id"]
-            out.update(catalog_status="verified",mbid=mbid,genres=genres_of(r))
-            detail={}
+            rows.sort(key=lambda r:(special_version(r), -record_score(r,title,artist), -int(r.get("score") or 0), r.get("first-release-date") or "9999"))
+            # Never switch to a different edition simply to obtain a Spotify link.
+            standard=[r for r in rows if not special_version(r)]
+            edition_requested=bool(re.search(r"\b(live|remix|demo|karaoke|instrumental|acoustic|edit|alternate|remaster(?:ed)?)\b", title+" "+album_hint,re.I))
+            rows=standard or (rows if edition_requested else [])
+        confirmed=rows[0] if rows else None
+        if confirmed:
+            r=confirmed; mbid=r["id"]
+            _,names=groups_for_record(r)
+            out.update(catalog_status="verified",mbid=mbid,genres=genres_of(r),catalog_artists=names)
             try:
                 detail=get_json(MB+"/recording/"+mbid+"?"+urlencode({"inc":"url-rels+genres","fmt":"json"}))
                 out["genres"]=genres_of(detail,r)
@@ -172,11 +195,17 @@ def catalog_lookup(title, artist, album_hint=""):
                         out["spotify_source"]="ListenBrainz"
                 except Exception:
                     pass
-        # iTunes genre enrichment only for the exact title/artist, never an artist guess.
+        # Query the base title and lead credit. Verify returned names rather than
+        # assuming that a search hit is the correct recording.
         if not out["genres"] or out["catalog_status"]!="verified" or not out["spotify_url"]:
             try:
-                data=get_json("https://itunes.apple.com/search?"+urlencode({"term":title+" "+artist,"country":"BE","media":"music","entity":"song","limit":12}))
-                match=next((x for x in data.get("results",[]) if x.get("kind")=="song" and fold(x.get("trackName"))==fold(title) and fold(x.get("artistName"))==fold(artist)),None)
+                query_artist=(out.get("catalog_artists") or [artist])[0]
+                data=get_json("https://itunes.apple.com/search?"+urlencode({"term":split_title(title)[0]+" "+query_artist,"country":"BE","media":"music","entity":"song","limit":25}))
+                matches=[x for x in data.get("results",[]) if x.get("kind")=="song" and plain_score(title,artist,x.get("trackName"),x.get("artistName"),confirmed)]
+                matches.sort(key=lambda x:(fold(x.get("collectionName"))!=fold(album_hint) if album_hint else False,
+                                           -plain_score(title,artist,x.get("trackName"),x.get("artistName"),confirmed),
+                                           x.get("releaseDate") or "9999"))
+                match=matches[0] if matches else None
                 if match:
                     out["catalog_status"]="verified"
                     player=apple_embed_url(match)
@@ -184,17 +213,31 @@ def catalog_lookup(title, artist, album_hint=""):
                         out["apple_embed_url"]=player
                     if not out["genres"] and isinstance(match.get("primaryGenreName"),str):
                         out["genres"]=[match["primaryGenreName"][:60]]
-                    out["catalog_source"]="Apple Music" if not out.get("mbid") else "MusicBrainz"
+                    out["catalog_source"]="Apple Music" if not confirmed else "MusicBrainz"
+                    if not out.get("catalog_artists"):
+                        out["catalog_artists"]=[match["artistName"]]+split_title(match["trackName"])[1]
                     if not out["spotify_url"] and match.get("collectionName"):
                         try:
-                            out["spotify_url"]=lb_mapping(get_json(LB_METADATA+"?"+urlencode({"artist_name":artist,"track_name":title,"release_name":match["collectionName"]})),title=title,artist=artist)
+                            out["spotify_url"]=metadata_mapping(match["trackName"],match["artistName"],match["collectionName"],confirmed)
                             if out["spotify_url"]:
                                 out["spotify_source"]="ListenBrainz"
                         except Exception:
                             pass
             except Exception:
                 pass
-        if out.get("mbid"):
+        # ListenBrainz's text index can miss featured artists when keyed by MBID.
+        # Retry once with the official lead credit and an actual release title.
+        if confirmed and not out["spotify_url"]:
+            releases=release_names(confirmed,album_hint)
+            if releases:
+                try:
+                    lead=(out.get("catalog_artists") or [artist])[0]
+                    out["spotify_url"]=metadata_mapping(confirmed["title"],lead,releases[0],confirmed)
+                    if out["spotify_url"]:
+                        out["spotify_source"]="ListenBrainz"
+                except Exception:
+                    pass
+        if confirmed:
             out["catalog_source"]="MusicBrainz"
     except Exception:
         out["catalog_status"]="unavailable"

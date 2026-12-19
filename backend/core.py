@@ -12,10 +12,11 @@ from urllib.error import HTTPError
 from decimal import Decimal
 from tempfile import NamedTemporaryFile
 from media import extract_media, shazam_scan
+from credits import equivalent_artists, artist_parts
 
 MAX_VIDEO = 20 * 1024 * 1024
 SOURCES = {"description", "texte", "parole", "audio", "metadata", "shazam", "pochette"}
-APP_VERSION = "1.7.2"
+APP_VERSION = "1.7.3"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 GEMINI_USAGE=[]
 USAGE_LOCK=threading.Lock()
@@ -78,6 +79,10 @@ def contains_name(haystack, name):
     needle = words(name)
     return bool(needle) and f" {needle} " in f" {words(haystack)} "
 
+def contains_credit(haystack, artist):
+    parts=artist_parts(artist)
+    return contains_name(haystack,artist) or (len(parts)>1 and all(contains_name(haystack,p) for p in parts))
+
 def instagram_audio(row):
     """Keep the exact named audio supplied by Instagram, without asking Gemini to guess."""
     for music in (row.get("musicInfo"), row.get("music"), row.get("music_info")):
@@ -115,10 +120,17 @@ def merge_tracks(existing, new):
     for track in new:
         key = words(track["title"]), words(track["artist"])
         if key not in result:
-            result[key] = dict(track)
-            continue
+            equivalent=next((k for k,t in result.items() if k[0]==key[0] and equivalent_artists(t["artist"],track["artist"])),None)
+            if equivalent is None:
+                result[key] = dict(track)
+                continue
+            key=equivalent
         old = result[key]
         old["sources"] = sorted(set(old["sources"] + track["sources"]))
+        if track.get("spotify_source")=="ShazamIO" and track.get("spotify_url") and not old.get("spotify_url"):
+            old.update(spotify_url=track["spotify_url"],spotify_source="ShazamIO")
+        if track.get("album_hint") and not old.get("album_hint"):
+            old["album_hint"]=track["album_hint"]
         if "metadata" not in old["sources"] and rank[track["confidence"]] > rank[old["confidence"]]:
             old.update(confidence=track["confidence"], evidence=track["evidence"])
     # A title-only observation may be attached to a single matching credited track
@@ -185,7 +197,7 @@ def grounded_tracks(raw, data, video=False, *, frames=False, audio=False):
                 haystack = " ".join(source_text[source])
                 if contains_name(haystack, title):
                     supported.append(source)
-                    if artist and contains_name(haystack,artist):
+                    if artist and contains_credit(haystack,artist):
                         credited.append(source)
             elif source in ("texte", "parole"):
                 transcript=visual_text if source=="texte" else spoken_names
@@ -202,8 +214,8 @@ def grounded_tracks(raw, data, video=False, *, frames=False, audio=False):
                     supported.append(source)
                     if explicit and not (direct or legacy):
                         track["confidence"]="probable"
-                    if artist and (contains_name(transcript,artist) or
-                      (legacy and "pochette" not in track["sources"] and contains_name(track["evidence"],artist))):
+                    if artist and (contains_credit(transcript,artist) or
+                      (legacy and "pochette" not in track["sources"] and contains_credit(track["evidence"],artist))):
                         credited.append(source)
         # A cover is never sufficient by itself to identify an individual song.
         if not supported:
@@ -537,7 +549,7 @@ def merge_visual_passes(existing, new):
         if len(before)!=1 or len(after)!=1:
             continue
         a,b=before[0],after[0]
-        if not a["artist"] or not b["artist"] or words(a["artist"])==words(b["artist"]):
+        if not a["artist"] or not b["artist"] or equivalent_artists(a["artist"],b["artist"]):
             continue
         if set(a["sources"]+b["sources"])&{"metadata","shazam"}:
             continue

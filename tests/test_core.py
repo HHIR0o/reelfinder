@@ -235,3 +235,17 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(result['partial'])
 
 if __name__=='__main__': unittest.main()
+
+class ArtistCreditTests(unittest.TestCase):
+    def test_collaboration_grounded_across_different_separators(self):
+        raw=match("We Major","Kanye West feat. Nas & Really Doe","texte")
+        raw["tracks"][0]["visible_text"]="We Major — Kanye West, Nas, Really Doe"
+        tracks=grounded_tracks(raw,{},frames=True)
+        self.assertEqual(tracks[0]["artist"],"Kanye West feat. Nas & Really Doe")
+
+    def test_collaboration_separators_not_conflicting(self):
+        a={"title":"We Major","artist":"Kanye West feat. Nas & Really Doe","sources":["texte"],"confidence":"probable","evidence":"We Major — Kanye West"}
+        b={**a,"artist":"Kanye West, Nas, Really Doe","sources":["parole"]}
+        merged=merge_visual_passes([a],[b])
+        self.assertEqual(len(merged),1)
+        self.assertEqual(set(merged[0]["sources"]),{"texte","parole"})

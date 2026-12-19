@@ -20,6 +20,7 @@
     const apple=appleEmbed(t.apple_embed_url);
     return apple?{url:apple,provider:"Apple Music",height:175}:null;
   }
+  const artistsOf=t=>t.catalog_artists?.length?t.catalog_artists:[t.artist].filter(Boolean);
   const keyOf=t=>normalize(t.title)+"|"+normalize(t.artist);
   function sameTrack(a,b){
     const url=directSpotify(a.spotify_url), other=directSpotify(b.spotify_url);
@@ -42,6 +43,8 @@
       sources:[...new Set([...(a.sources||[]),...(b.sources||[])])],
       origins:[...new Set([...(a.origins||[]),...(b.origins||[])])],
       genres:[...new Set([...(a.genres||[]),...(b.genres||[])])],
+      catalog_artists:better.catalog_artists?.length?better.catalog_artists:(other.catalog_artists||[]),
+      album_hint:better.album_hint||other.album_hint||"",
       added:!!(a.added||b.added),favorite:!!(a.favorite||b.favorite),
       confidence:proof.confidence,evidence:proof.evidence,
       discovered:[a.discovered,b.discovered].filter(Boolean).sort()[0],
@@ -68,11 +71,11 @@
   }
   function filterTracks(list,{search="",filter="all",artist="",genre=""}={}){
     const q=normalize(search);
-    return list.filter(t=>normalize(t.title+" "+t.artist+" "+(t.genres||[]).join(" ")).includes(q)&&
+    return list.filter(t=>normalize(t.title+" "+t.artist+" "+artistsOf(t).join(" ")+" "+(t.genres||[]).join(" ")).includes(q)&&
       (filter==="all"||(filter==="saved"?t.added:filter==="favorites"?t.favorite:!t.added))&&
-      (!artist||normalize(t.artist)===artist)&&
+      (!artist||normalize(t.artist)===artist||artistsOf(t).some(a=>normalize(a)===artist))&&
       (!genre||(genre==="unknown"?!(t.genres||[]).length:(t.genres||[]).some(g=>normalize(g)===genre))));
   }
-  const api={normalize,directSpotify,spotifySearch,appleEmbed,preview,keyOf,sameTrack,mergeEntries,duplicateGroups,mergeDuplicates,possibleDuplicates,filterTracks};
+  const api={normalize,directSpotify,spotifySearch,appleEmbed,preview,artistsOf,keyOf,sameTrack,mergeEntries,duplicateGroups,mergeDuplicates,possibleDuplicates,filterTracks};
   if(typeof module!=="undefined"&&module.exports)module.exports=api;else root.ReelLibrary=api;
 })(typeof self!=="undefined"?self:globalThis);

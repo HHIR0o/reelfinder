@@ -32,3 +32,9 @@ assert.equal(L.filterTracks(merged,{filter:"favorites",artist:"loaded honey",gen
 assert.equal(L.filterTracks(merged,{search:"don't speak",artist:"no doubt"}).length,1);
 assert.equal(L.sameTrack({...a,artist:""}, {...a,artist:"",origins:["https://www.instagram.com/reel/other/"]}),false);
 console.log("25 tests de bibliothèque et lecteurs réussis.");
+const collaboration={title:"We Major",artist:"Kanye West",catalog_artists:["Kanye West","Nas","Really Doe"],catalog_status:"verified",spotify_url:url};
+assert.equal(L.filterTracks([collaboration],{artist:"nas"}).length,1);
+assert.equal(L.filterTracks([collaboration],{search:"really doe"}).length,1);
+assert.deepEqual(L.mergeEntries(collaboration,{...collaboration,catalog_artists:[]}).catalog_artists,collaboration.catalog_artists);
+assert.equal(L.sameTrack(collaboration,{...collaboration,artist:"Kanye West feat. Nas & Really Doe"}),true);
+console.log("4 tests de collaborations réussis.");

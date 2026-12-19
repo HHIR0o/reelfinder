@@ -174,3 +174,14 @@ Configurer FRONTEND_ORIGINS=http://localhost:8080 pour ce test, puis
 http://localhost:8000 dans les réglages de la PWA.
 
 Les tests unitaires hors réseau : `python -m unittest discover -s tests -v`.
+
+### Version 1.7.3 — collaborations
+
+La recherche MusicBrainz interroge le crédit complet et les artistes individuels.
+Les variantes explicites « feat. », « ft. » et les séparateurs sont normalisées,
+sans assimiler une reprise, un remix ou un artiste au nom seulement approchant.
+Si ListenBrainz ne trouve pas le lien par MBID, une recherche avec le titre, le
+crédit et la sortie vérifiés peut compléter le résultat. Les crédits confirmés
+apparaissent dans la bibliothèque et dans le filtre des artistes. Le bouton
+« Vérifier Spotify » peut retenter un titre sans relancer Gemini ni Apify.
+Les résultats sans lien direct sont conservés en cache une heure, pas sept jours.

@@ -94,3 +94,86 @@ class CatalogTests(unittest.TestCase):
                 w.writeframesraw(struct.pack("<h",int(amp*math.sin(2*math.pi*400*i/8000))))
         self.assertTrue(any(abs(t-6)<=1 for t in audio_transitions(data.getvalue())))
 
+
+class CollaborationTests(unittest.TestCase):
+    def setUp(self):
+        CACHE.clear()
+
+    def test_primary_guest_and_feature_formats(self):
+        from catalog import recording_query
+        from credits import record_score
+        song={"id":MBID,"title":"Sweet Nothing","score":100,"artist-credit":[
+            {"name":"Calvin Harris","joinphrase":" feat. "},{"name":"Florence Welch"}]}
+        self.assertTrue(record_score(song,"Sweet Nothing","Calvin Harris"))
+        self.assertTrue(record_score(song,"Sweet Nothing (feat. Florence Welch)","Calvin Harris"))
+        self.assertTrue(record_score(song,"Sweet Nothing","Florence Welch, Calvin Harris"))
+        self.assertTrue(record_score(song,"Sweet Nothing","Calvin Harris & Florence Welch"))
+        self.assertFalse(record_score(song,"Sweet Nothing","Calvin Harris feat. Wrong Artist"))
+        self.assertFalse(record_score(song,"Sweet Nothing (feat. Wrong Artist)","Calvin Harris"))
+        self.assertFalse(record_score(song,"Sweet Nothing (Remix)","Calvin Harris"))
+        self.assertFalse(record_score(song,"Sweet Nothing (feat. Florence Welch - Remix)","Calvin Harris"))
+        q=recording_query("Sweet Nothing (feat. Florence Welch)","Calvin Harris")
+        self.assertIn('recording:"Sweet Nothing"',q)
+        self.assertIn('artistname:"Calvin Harris"',q)
+        self.assertIn('creditname:"Florence Welch"',q)
+
+    def test_three_artists_credit_name_and_wrong_artist(self):
+        from credits import record_score, plain_score
+        song={"title":"We Major","id":MBID,"artist-credit":[
+          {"name":"Kanye West","artist":{"name":"Ye"},"joinphrase":" feat. "},
+          {"name":"Nas","joinphrase":" & "},{"name":"Really Doe"}]}
+        for name in ("Kanye West","Ye","Kanye West feat. Nas & Really Doe","Kanye West, Really Doe, Nas","Kanye West x Nas"):
+            self.assertTrue(record_score(song,"We Major",name),name)
+        self.assertFalse(record_score(song,"We Major","Kanté West"))
+        self.assertFalse(record_score(song,"We Major","Kanye West, Wrong"))
+        self.assertTrue(plain_score("We Major","Kanye West","We Major","Kanye West, Nas & Really Doe",song))
+        self.assertFalse(plain_score("We Major","Kanye West","We Major","Kanye West, Unrelated Artist",song))
+
+    def test_group_not_split_into_individual_people(self):
+        from credits import record_score, plain_score
+        band={"title":"September","artist-credit":[{"name":"Earth, Wind & Fire"}]}
+        self.assertTrue(record_score(band,"September","Earth, Wind & Fire"))
+        self.assertFalse(record_score(band,"September","Earth"))
+        self.assertFalse(plain_score("September","Earth","September","Earth, Wind & Fire"))
+        self.assertFalse(record_score(band,"September","Wind"))
+
+    def test_featured_title_apple_to_spotify_metadata(self):
+        sweet={"id":MBID,"title":"Sweet Nothing","score":100,"artist-credit":[
+            {"name":"Calvin Harris","joinphrase":" feat. "},{"name":"Florence Welch"}]}
+        apple={"kind":"song","trackName":"Sweet Nothing (feat. Florence Welch)","artistName":"Calvin Harris",
+               "collectionName":"18 Months","primaryGenreName":"Dance"}
+        mapping=[{"track_name":"Sweet Nothing","artist_name":"Calvin Harris, Florence Welch","release_name":"18 Months","spotify_track_ids":["24LS4lQShWyixJ0ZrJXfJ5"]}]
+        with patch("catalog.get_json", side_effect=[{"recordings":[sweet]}, {}, [], {"results":[apple]}, mapping]) as req:
+            result=catalog_lookup("Sweet Nothing","Calvin Harris")
+            self.assertEqual(result["spotify_url"],"https://open.spotify.com/track/24LS4lQShWyixJ0ZrJXfJ5")
+            self.assertEqual(result["catalog_artists"],["Calvin Harris","Florence Welch"])
+            self.assertIn("track_name=Sweet+Nothing+%28feat.+Florence+Welch%29",req.call_args.args[0])
+
+    def test_we_major_fallback_to_verified_album_and_lead(self):
+        west={"id":MBID,"title":"We Major","score":100,"artist-credit":[
+              {"name":"Kanye West","joinphrase":" feat. "},{"name":"Nas","joinphrase":" & "},{"name":"Really Doe"}],
+              "releases":[{"title":"Late Registration","date":"2005-08-30","status":"Official"}]}
+        mapping=[{"track_name":"We Major","artist_name":"Kanye West, Nas, Really Doe","release_name":"Late Registration","spotify_track_ids":["16psbAyzJJ0YZyaJiOohtX"]}]
+        with patch("catalog.get_json",side_effect=[{"recordings":[west]},{},[],{"results":[]},mapping]) as req:
+            result=catalog_lookup("We Major","Kanye West","Late Registration")
+            self.assertEqual(result["spotify_url"],"https://open.spotify.com/track/16psbAyzJJ0YZyaJiOohtX")
+            self.assertEqual(result["catalog_artists"],["Kanye West","Nas","Really Doe"])
+            self.assertIn("release_name=Late+Registration",req.call_args.args[0])
+
+    def test_metadata_rejects_mismatched_album_and_remix(self):
+        self.assertEqual(lb_mapping([{"track_name":"Exact song","artist_name":"Real Artist","release_name":"Other","spotify_track_ids":[ID]}],title="Exact song",artist="Real Artist",album="Original"),"")
+        self.assertEqual(lb_mapping([{"track_name":"Exact song (Remix)","artist_name":"Real Artist","spotify_track_ids":[ID]}],title="Exact song",artist="Real Artist"),"")
+
+    def test_unmatched_cache_expires_after_one_hour(self):
+        import time
+        CACHE[("exactsong","realartist","")]=(time.time()-3601,{"catalog_status":"unmatched","genres":[],"spotify_url":""})
+        with patch("catalog.get_json",side_effect=[{"recordings":[RECORD]},{"genres":[{"name":"Rock"}],"relations":[{"type":"streaming","url":{"resource":URL}}]}]):
+            self.assertEqual(catalog_lookup("Exact song","Real Artist")["spotify_url"],URL)
+
+    def test_only_live_recording_not_accepted_as_original(self):
+        live={**RECORD,"disambiguation":"live at the arena"}
+        with patch("catalog.get_json",side_effect=[{"recordings":[live]},{"results":[]}]) as req:
+            result=catalog_lookup("Exact song","Real Artist")
+            self.assertEqual(result["spotify_url"],"")
+            self.assertEqual(result["catalog_status"],"unmatched")
+            self.assertEqual(req.call_count,2)
